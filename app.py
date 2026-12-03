@@ -1728,7 +1728,8 @@ def _reapply_captions(job_id, clip_index, video_path):
                                      clip['caption_style'],
                                      clip.get('layout_ranges'))
         import main as _main
-        return _main.auto_caption_clip(video_path, transcript, start, end)
+        return _main.auto_caption_clip(video_path, transcript, start, end,
+                                       layout=clip.get('layout_ranges'))
     except Exception as e:
         print(f"⚠️  Could not re-apply captions to {video_path}: {e}")
         return None
@@ -5353,6 +5354,10 @@ LAYOUT_ENV = {
     "screencast": "SCREENCAST_LAYOUT",  # slides/screen share over the speaker
     "speaker_cut": "SPEAKER_CUT",     # hard cuts to whoever is talking
     "punch_in": "PUNCH_IN",           # small push on the clip's beats
+    # Creator (55%) over gameplay. "streamer" was a 1/3 version, dropped; old
+    # requests that still send it get the one size there is.
+    "streamer": "STREAMER_HALF",
+    "streamer_half": "STREAMER_HALF",
 }
 
 # Stacking and cutting both need to know who is speaking.

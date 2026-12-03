@@ -38,6 +38,51 @@ class TestLayersFromGraph:
             OW, OH, reframe_v2.full_width_content_height(W, H, OW)))
         assert fg["src"] == [0.0, 0.0, float(W), float(H)] and fg["dst"][2] == OW
 
+    @pytest.mark.parametrize("ratio,box", [
+        (1 / 3.0, (1500, 760, 380, 280)),   # webcam bottom-right, creator a third
+        (0.55, (40, 700, 420, 340)),        # webcam bottom-left, 55/45
+    ])
+    def test_streamer_puts_the_webcam_over_the_game(self, ratio, box):
+        cam, game = _layers(camera_inset.streamer_filtergraph(W, H, OW, OH, box, ratio))
+        assert cam["dst"] == [0, 0, OW, round(OH * ratio) // 2 * 2]
+        assert game["dst"][1] == cam["dst"][3] and game["dst"][1] + game["dst"][3] == OH
+        assert "blur" not in cam and "blur" not in game
+        # The webcam crop stays inside the inset; the game crop stays clear of it.
+        bx, by, bw, bh = box
+        cx, cy, cw, ch = cam["src"]
+        assert bx <= cx and cx + cw <= bx + bw and by <= cy and cy + ch <= by + bh
+        gx, _gy, gw, _gh = game["src"]
+        assert gx + gw <= bx or gx >= bx + bw
+        # Both bands keep their aspect: no stretched faces.
+        for l in (cam, game):
+            assert l["src"][2] / l["src"][3] == pytest.approx(l["dst"][2] / l["dst"][3], rel=0.01)
+
+    @pytest.mark.parametrize("person", [((85, 469, 216, 86), False), ((180, 470, 100, 100), True)])
+    def test_streamer_frames_the_person_and_keeps_the_game_clear(self, person):
+        # Real stream: the inset estimate (0,409,323,181) was smaller than the
+        # webcam (~0..432 wide); framing it cut the chin and leaked the edge.
+        box = (0, 409, 323, 181)
+        for ratio in (1 / 3.0, 0.55):
+            cam, game = _layers(camera_inset.streamer_filtergraph(
+                W, H, OW, OH, box, ratio, person))
+            (px, py, pw, ph), _face = person
+            cx, cy, cw, ch = cam["src"]
+            assert cx < px + pw / 2 < cx + cw and cy < py + ph / 2 < cy + ch
+            assert game["src"][0] >= 432
+
+    def test_streamer_half_shows_more_game_without_bars(self):
+        # Real stream: webcam on the left, ~0..444 with the margin.
+        box, person = (0, 409, 323, 181), ((85, 469, 216, 86), False)
+        graph = camera_inset.streamer_filtergraph(W, H, OW, OH, box, 0.55, person)
+        assert "pad=" not in graph
+        cam, game = _layers(graph)
+        assert cam["dst"][3] == 1056 and game["dst"][1:] == [1056, OW, OH - 1056]
+        assert game["src"][0] >= 432
+        # The tall band stays inside the webcam (~388..682 tall on that stream)
+        # instead of reaching the view counter under it.
+        assert cam["src"][1] >= 388 and cam["src"][1] + cam["src"][3] <= 682
+        assert game["src"][2] == 1350   # 70% of the width, vs 63% at 50/50
+
     def test_split_stacks_two_crops(self):
         top, bottom = _layers(split_layout.split_filtergraph(W, H, OW, OH, (500, 450), (1400, 500)))
         assert top["dst"][1] == 0 and bottom["dst"][1] == top["dst"][3]

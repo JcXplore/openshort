@@ -42,6 +42,9 @@ def write(video_path, ranges):
         band = _band(r[3] if len(r) > 3 else None)
         if band:
             entry["content"] = list(band)
+        seam = _seam(r[4] if len(r) > 4 else None)
+        if seam:
+            entry["seam"] = seam
         payload.append(entry)
     try:
         with open(sidecar_path(video_path), "w") as f:
@@ -75,6 +78,22 @@ def _band(value):
     return None
 
 
+def _seam(value):
+    """A valid caption line (frame fraction strictly inside the frame), or None."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(v, 4) if 0.05 <= v <= 0.95 else None
+
+
+def seam_of(r):
+    """Where captions go on a normalised range: its own ``seam`` (a streamer
+    clip's blur strip, which depends on the webcam's shape), else the
+    layout's, else None (bottom)."""
+    return r.get("seam") or SEAMS.get(r["layout"])
+
+
 def normalise(ranges):
     """Accept the sidecar/metadata shape or bare tuples; drop anything odd
     (an old metadata file, a hand-edited value) instead of raising. A
@@ -84,10 +103,11 @@ def normalise(ranges):
         try:
             if isinstance(r, dict):
                 s, e, layout = r["start"], r["end"], r.get("layout", "")
-                band = r.get("content")
+                band, seam = r.get("content"), r.get("seam")
             else:
                 s, e, layout = r[:3]
                 band = r[3] if len(r) > 3 else None
+                seam = r[4] if len(r) > 4 else None
             s, e = float(s), float(e)
         except (KeyError, TypeError, ValueError):
             continue
@@ -96,17 +116,31 @@ def normalise(ranges):
             band = _band(band)
             if band:
                 entry["content"] = list(band)
+            seam = _seam(seam)
+            if seam:
+                entry["seam"] = seam
             out.append(entry)
     return out
 
 
+# Layouts with a horizontal seam, and where it sits (fraction of frame height).
+SEAMS = {"split": 0.5, "streamer_half": 0.55, "streamer": 1 / 3.0}
+
+
 def split_ranges(ranges):
-    """(start, end) pairs of the stretches where captions belong on the seam."""
-    return [(r["start"], r["end"]) for r in normalise(ranges) if r["layout"] == "split"]
+    """The stretches where captions belong on the seam: (start, end) for a
+    mid-frame seam, (start, end, seam) when it sits elsewhere."""
+    out = []
+    for r in normalise(ranges):
+        seam = seam_of(r)
+        if seam is not None:
+            out.append((r["start"], r["end"]) if seam == 0.5
+                       else (r["start"], r["end"], seam))
+    return out
 
 
 def in_split(t, splits):
-    return any(s <= t < e for s, e in splits or [])
+    return any(r[0] <= t < r[1] for r in splits or [])
 
 
 def remap(ranges, segments):
@@ -131,8 +165,9 @@ def remap(ranges, segments):
                 moved = {"start": round(s - seg_s + offset, 3),
                          "end": round(e - seg_s + offset, 3),
                          "layout": r["layout"]}
-                if "content" in r:
-                    moved["content"] = r["content"]
+                for key in ("content", "seam"):
+                    if key in r:
+                        moved[key] = r[key]
                 out.append(moved)
         offset += seg_e - seg_s
     return out

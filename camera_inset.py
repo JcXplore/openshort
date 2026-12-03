@@ -22,6 +22,15 @@ import os
 
 from ffmpeg_utils import blurred_backdrop
 
+# Creator-over-gameplay layout, chosen per job in the dashboard (app.LAYOUT_ENV):
+# STREAMER_LAYOUT gives the creator a third of the frame; STREAMER_HALF a bit
+# over half (55/45): an even split cropped the game to 63% of its width, and a
+# shorter game band is the only way to show more of it without bars (~70%).
+STREAMER_HALF = os.environ.get("STREAMER_HALF", "0") == "1"
+STREAMER = STREAMER_HALF or os.environ.get("STREAMER_LAYOUT", "0") == "1"
+STREAMER_STRATEGY = "STREAMER_HALF" if STREAMER_HALF else "STREAMER"
+STREAMER_RATIO = 0.55 if STREAMER_HALF else 1 / 3.0
+
 CORNER_MARGIN = 0.20   # a subject this far from an edge (as a fraction of the
                        # frame) still counts as anchored to it
 
@@ -197,8 +206,42 @@ def detect(video_path, samples=10):
     None means "no usable inset here", which callers must treat as "use another
     layout" rather than as an error.
     """
-    import cv2
+    found = _cornered_subjects(video_path, samples)
+    if not found:
+        return None
+    frame_w, frame_h, subjects = found
+    boxes = [inset_box(box, frame_w, frame_h, face=face) for box, face in subjects]
+    if len(boxes) < max(3, samples // 3):
+        return None
+    return stable_box(boxes, frame_w, frame_h)
+
+
+def subject(video_path, samples=10):
+    """(median face or body box, is_face) of the person in the corner, or None.
+
+    The streamer layout frames the person, not the estimated inset: inset_box
+    is a guess at the window's edges that is good enough for a small band, but
+    enlarged to a third of the frame its error cut the chin off (a face sat at
+    the bottom of a box it was meant to be in the middle of).
+    """
     import numpy as np
+
+    found = _cornered_subjects(video_path, samples)
+    if not found:
+        return None
+    _w, _h, subjects = found
+    faces = [b for b, face in subjects if face]
+    picked, is_face = (faces, True) if len(faces) * 2 >= len(subjects) else (
+        [b for b, face in subjects if not face], False)
+    if len(picked) < 3:
+        return None
+    return tuple(int(v) for v in np.median(np.array(picked, dtype=float), axis=0)), is_face
+
+
+def _cornered_subjects(video_path, samples):
+    """(frame_w, frame_h, [(raw detection box, is_face)]) for the sampled frames
+    whose person sits in a corner, or None when the video cannot be read."""
+    import cv2
     import main as m
     import screencast_layout
 
@@ -212,7 +255,7 @@ def detect(video_path, samples=10):
         cap.release()
         return None
 
-    boxes = []
+    found = []
     try:
         for i in range(samples):
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(i * total / samples))
@@ -232,14 +275,10 @@ def detect(video_path, samples=10):
                 continue
             if not is_cornered(box, frame_w, frame_h):
                 continue
-            boxes.append(inset_box(box, frame_w, frame_h, face=bool(faces)))
+            found.append((tuple(box), bool(faces)))
     finally:
         cap.release()
-
-    if len(boxes) < max(3, samples // 3):
-        return None
-
-    return stable_box(boxes, frame_w, frame_h)
+    return frame_w, frame_h, found
 
 
 def stable_box(boxes, frame_w, frame_h, min_agree=3):
@@ -453,3 +492,336 @@ def inset_filtergraph(orig_w, orig_h, out_w, out_h, box, camera_ratio=None):
         f"[withscreen][cam]overlay=x=0:y={filler_h // 2 + screen_h},"
         f"setsar=1[v]"
     )
+
+
+def _even(v, low=2):
+    v = int(v)
+    return max(low, v - v % 2)
+
+
+def _webcam_fit(out_w, cam_h, rect):
+    """(w, h) of the whole webcam scaled into the creator band: full width,
+    or full height for a webcam taller than the band's shape."""
+    rw, rh = _even(int(rect[2])), _even(int(rect[3]))
+    fw, fh = out_w, _even(out_w * rh / float(rw))
+    if fh > cam_h:
+        fw, fh = _even(cam_h * rw / float(rh)), cam_h
+    return fw, fh
+
+
+def streamer_caption_seam(out_w, out_h, rect, camera_ratio):
+    """Where the captions go on a streamer scene with a known webcam, as a
+    fraction of the frame height: the middle of the blur under the webcam
+    (the user's pick). None without a rect: the band edge (layout_ranges)."""
+    if not rect:
+        return None
+    cam_h = _even(out_h * camera_ratio)
+    _fw, fh = _webcam_fit(out_w, cam_h, rect)
+    below_top = (cam_h - fh) // 4 * 2 + fh
+    return round((below_top + cam_h) / 2.0 / out_h, 4)
+
+
+def streamer_filtergraph(orig_w, orig_h, out_w, out_h, box, camera_ratio=1 / 3.0,
+                         person=None, rect=None):
+    """Creator on top, gameplay below, both filling their band.
+
+    The opposite stack to inset_filtergraph, for stream clips where the person
+    is the hook. ``camera_ratio`` is the creator band's share of the height
+    (1/3 or 0.55, picked per job). ``person`` is subject()'s (box, is_face):
+    the creator crop is centred on it, a face taking a third of the band's
+    width. Without it the crop is the largest band-shaped piece of the inset.
+    The game crop is centred but pushed clear of the webcam, so the creator
+    does not show up a second time in the bottom band. ``rect`` is the webcam
+    window's real edges (webcam_rect): when known, the band shows the whole
+    webcam over a blurred copy of itself and the game keeps clear of exactly
+    it.
+    """
+    cam_h = _even(out_h * camera_ratio)
+    game_h = out_h - cam_h
+    aspect = out_w / float(cam_h)
+
+    bx, by, bw, bh = (int(v) for v in box)
+    bw, bh = max(2, bw), max(2, bh)
+    cam_left, cam_right = bx, bx + bw   # what the game crop must not include
+    if person:
+        (px, py, pw, ph), is_face = person
+        cw = pw * (OVERLAY_FACE_WIDTHS if is_face else INSET_PADDING)
+        ch = cw / aspect
+        # The webcam's width, estimated before the cap below narrows the crop:
+        # the game crop keeps clear of the window, not of what the band shows.
+        cam_left = min(cam_left, px + pw / 2.0 - cw / 2.0)
+        cam_right = max(cam_right, px + pw / 2.0 + cw / 2.0)
+        # A tall band (55/45) would reach past the webcam's bottom edge into the
+        # stream's overlays (a view counter, on a real stream). A webcam is
+        # about 2.5 faces, or 1.25 YOLO head-and-chest boxes, tall: cap there
+        # and narrow the crop to keep the band's shape.
+        cap = orig_h if rect else min(orig_h, pw * (2.5 if is_face else 1.25))
+        if ch > cap:
+            cw, ch = cap * aspect, cap
+        mid_x, mid_y = px + pw / 2.0, py + ph / 2.0
+        cx = mid_x - cw / 2.0
+        # YOLO's box is head and chest, so the person's middle sits lower.
+        cy = mid_y - ch * (0.45 if is_face else 0.4)
+    else:
+        # The largest band-shaped crop that fits in the inset box.
+        cw, ch = (bh * aspect, bh) if bw / float(bh) > aspect else (bw, bw / aspect)
+        cx, cy = bx + (bw - cw) / 2.0, by + (bh - ch) / 2.0
+    if rect:
+        # Shrink to fit the window (keeping the band's shape), then slide in.
+        rx, ry, rw, rh = (int(v) for v in rect)
+        if cw > rw:
+            cw, ch = rw, rw / aspect
+        if ch > rh:
+            cw, ch = rh * aspect, rh
+        cw, ch = _even(cw), _even(ch)
+        cx = max(rx, min(cx, rx + rw - cw))
+        cy = max(ry, min(cy, ry + rh - ch))
+        # Even offsets, rounded INTO the window.
+        cx, cy = int(cx) + int(cx) % 2, int(cy) + int(cy) % 2
+        while cx + cw > rx + rw:
+            cw -= 2
+        while cy + ch > ry + rh:
+            ch -= 2
+        cam_left, cam_right = rx - orig_w * 0.01, rx + rw + orig_w * 0.01
+    else:
+        cw, ch = _even(min(cw, orig_w)), _even(min(ch, orig_h))
+        cx = _even(max(0, min(cx, orig_w - cw)), 0)
+        cy = _even(max(0, min(cy, orig_h - ch)), 0)
+        # Both boxes are estimates of the window; keep a margin past the wider
+        # one (a webcam edge leaked into the game band on a real stream).
+        margin = orig_w * 0.05
+        cam_left = min(cam_left, cx) - margin
+        cam_right = max(cam_right, cx + cw) + margin
+
+    # Gameplay: full height of the source, band-shaped, centred, then shifted
+    # clear of the webcam if the centred crop would include part of it.
+    gw = _even(min(orig_w, orig_h * out_w / float(game_h)))
+    gh = _even(min(orig_h, gw * game_h / float(out_w)))
+    gx = (orig_w - gw) / 2.0
+    if (cam_left + cam_right) / 2.0 > orig_w / 2.0:   # webcam on the right
+        gx = min(gx, cam_left - gw)
+    else:                                              # webcam on the left
+        gx = max(gx, cam_right)
+    gx = _even(max(0, min(gx, orig_w - gw)), 0)
+    gy = _even((orig_h - gh) / 2.0, 0)
+
+    if rect:
+        # The whole webcam, full width, over a blurred copy of itself: the
+        # creator stays in when he stands up or walks to the side, and a guest
+        # at the edge of the webcam shows too (the user picked this over a
+        # tighter crop that follows the person).
+        rx, ry, rw, rh = (int(v) for v in rect)
+        rw, rh = _even(rw), _even(rh)
+        fw, fh = _webcam_fit(out_w, cam_h, rect)
+        return (
+            f"[0:v]split=3[bga][fga][ga];"
+            f"[bga]crop=w={rw}:h={rh}:x={rx}:y={ry},{blurred_backdrop(out_w, cam_h, 30)}[bg];"
+            f"[fga]crop=w={rw}:h={rh}:x={rx}:y={ry},scale={fw}:{fh}[fg];"
+            f"[bg][fg]overlay=x={(out_w - fw) // 4 * 2}:y={(cam_h - fh) // 4 * 2}[cam];"
+            f"[ga]crop=w={gw}:h={gh}:x={gx}:y={gy},scale={out_w}:{game_h}[game];"
+            f"[cam][game]vstack=inputs=2,setsar=1[v]"
+        )
+    return (
+        f"[0:v]split=2[ca][ga];"
+        f"[ca]crop=w={cw}:h={ch}:x={cx}:y={cy},scale={out_w}:{cam_h}[cam];"
+        f"[ga]crop=w={gw}:h={gh}:x={gx}:y={gy},scale={out_w}:{game_h}[game];"
+        f"[cam][game]vstack=inputs=2,setsar=1[v]"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# The webcam's real rectangle, found once per stream (streamer layout)
+# --------------------------------------------------------------------------- #
+# Estimating the window from the person's size failed on a real stream: the
+# same webcam measured differently clip to clip, and the crop reached into the
+# view counter under it. The window itself is the one thing on screen whose
+# border never moves while the game under it does, so the median of frames
+# spread over the stream keeps that border sharp and smears everything else.
+EDGE_SAMPLES = 16
+EDGE_SEARCH = 0.45      # how far from the person to look for a border (frame share)
+LOCK_FILE = "streamer_webcam.json"
+
+
+def _gray_frames(video_path, samples, start_f=0, end_f=None):
+    """Grey frames (float32) spread evenly over [start_f, end_f)."""
+    import cv2
+    import numpy as np
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return []
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    end_f = total if end_f is None else min(end_f, total)
+    out = []
+    try:
+        if end_f - 1 < start_f:
+            return []
+        for f_idx in np.linspace(start_f, end_f - 1, samples):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(f_idx)))
+            ok, frame = cap.read()
+            if ok:
+                out.append(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype("float32"))
+    finally:
+        cap.release()
+    return out
+
+
+def _strongest_edge(profile, lo, hi, near_end=False, ok=None):
+    """Index of the border line in ``profile`` within [lo, hi), or None. A
+    border is a straight line, so its median contrast across the band stands
+    well above the image's own edges there.
+
+    Of the lines at least half as strong as the strongest, the one nearest
+    the person wins (``near_end``: the person sits at ``hi``, not ``lo``):
+    the border is the first strong line going out from the person, and the
+    strongest alone was the overlay's bars at the screen's edges. Lines with
+    gameplay moving on their far side (``ok(index)``) are preferred; when
+    none has (a static view counter right under the webcam), the nearest
+    strong line still wins."""
+    import numpy as np
+
+    lo, hi = max(0, int(lo)), min(len(profile), int(hi))
+    if hi - lo < 3:
+        return None
+    seg = profile[lo:hi]
+    lines = [lo + int(i) for i in np.flatnonzero(seg >= max(4.0, 4.0 * float(np.median(seg))))]
+    if not lines:
+        return None
+    peak = max(profile[i] for i in lines)
+    strong = [i for i in lines if profile[i] >= peak * 0.5]
+    moving = [i for i in strong if ok(i)] if ok else []
+    pick = moving or strong
+    return pick[-1] if near_end else pick[0]
+
+
+def webcam_rect(frames, person):
+    """``(x, y, w, h)`` of the webcam window around ``person`` (a face or body
+    box inside it), from grey ``frames`` spread over the stream, or None.
+
+    A side with no border found runs to the frame edge: an inset pinned to
+    the edge of the picture has no line there.
+    """
+    import numpy as np
+
+    if len(frames) < 3 or not person:
+        return None
+    stack = np.stack(frames)
+    med = np.median(stack, axis=0)
+    # How much each pixel changes over the stream: gameplay all the time, the
+    # webcam's room hardly. A border has gameplay on its outer side only.
+    moving = np.std(stack, axis=0)
+    h, w = med.shape
+    px, py, pw, ph = (int(v) for v in person)
+    cx = px + pw / 2.0
+    half = max(8, int(pw * 0.6))
+    x0, x1 = max(0, int(cx - half)), min(w, int(cx + half))
+    rows = np.median(np.abs(np.diff(med[:, x0:x1], axis=0)), axis=1)
+    row_move = moving[:, x0:x1].mean(axis=1)
+
+    def border(profile, i, outside_before):
+        a = profile[max(0, i - 7):i + 1].mean()            # before the line
+        b = profile[i + 1:i + 9].mean()                     # after it
+        out, inside = (a, b) if outside_before else (b, a)
+        return out > 1.15 * inside + 0.5      # real streams: 1.25x to 1.9x
+
+    # Near the person: a webcam is a few faces (or body boxes) tall, and
+    # searching half the screen reached the overlay's bars (one stream) and
+    # the view counter's bottom (another).
+    reach_y = int(min(h * EDGE_SEARCH, max(2.5 * ph, 0.2 * h)))
+    top_i = _strongest_edge(rows, py - reach_y, py, near_end=True,
+                            ok=lambda i: border(row_move, i, True))
+    bot_i = _strongest_edge(rows, py + ph, py + ph + reach_y,
+                            ok=lambda i: border(row_move, i, False))
+    top = 0 if top_i is None else top_i + 1
+    bottom = h if bot_i is None else bot_i + 1
+    if bottom - top < ph:
+        return None
+    cols = np.median(np.abs(np.diff(med[top:bottom, :], axis=1)), axis=0)
+    col_move = moving[top:bottom, :].mean(axis=0)
+    reach_x = int(w * EDGE_SEARCH)
+    left_i = _strongest_edge(cols, cx - reach_x, px, near_end=True,
+                             ok=lambda i: border(col_move, i, True))
+    right_i = _strongest_edge(cols, px + pw, cx + reach_x,
+                              ok=lambda i: border(col_move, i, False))
+    left = 0 if left_i is None else left_i + 1
+    right = w if right_i is None else right_i + 1
+    if right - left < pw:
+        return None
+    # A webcam is an inset; a "window" over half the screen is something else.
+    if right - left > w * 0.5 or bottom - top > h * 0.7:
+        return None
+    return (left, top, right - left, bottom - top)
+
+
+def lock_webcam(video_path, out_dir):
+    """Find the webcam once on the whole stream and write it to ``out_dir``
+    as LOCK_FILE, for every clip of the job (reframe reads it with
+    ``read_lock``). A clip is a minute of the stream; on a dark stretch the
+    face detectors miss the person and the clip used to lose the layout.
+    Returns the lock, or None when there is no webcam to lock."""
+    import json
+
+    box = detect(video_path, samples=12)
+    if not box:
+        return None
+    person = subject(video_path, samples=12)
+    rect = webcam_rect(_gray_frames(video_path, EDGE_SAMPLES), person[0]) if person else None
+    lock = {"box": list(box), "person": list(person[0]) if person else None,
+            "is_face": bool(person[1]) if person else False,
+            "rect": list(rect) if rect else None}
+    try:
+        with open(os.path.join(out_dir, LOCK_FILE), "w") as f:
+            json.dump(lock, f)
+    except OSError:
+        pass
+    return lock
+
+
+def read_lock(clip_path):
+    """The job's webcam lock next to ``clip_path``, validated as numbers (the
+    job directory may have been written by another machine), or None."""
+    import json
+
+    try:
+        with open(os.path.join(os.path.dirname(clip_path), LOCK_FILE)) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+
+    def _box(v):
+        try:
+            x, y, w, h = (int(float(n)) for n in v)
+        except (TypeError, ValueError):
+            return None
+        return (x, y, w, h) if w > 1 and h > 1 and x >= 0 and y >= 0 else None
+
+    if not isinstance(data, dict):
+        return None
+    box = _box(data.get("box"))
+    if not box:
+        return None
+    person = _box(data.get("person"))
+    return {"box": box, "person": (person, bool(data.get("is_face"))) if person else None,
+            "rect": _box(data.get("rect"))}
+
+
+def rect_present(frames, rect):
+    """Whether the webcam window's border shows in most of these grey frames:
+    the scene check for a locked rectangle, which unlike a face does not need
+    the room to be lit."""
+    import numpy as np
+
+    x, y, w, h = rect
+    hits = 0
+    for f in frames:
+        fh, fw = f.shape
+        band = f[:, x:min(fw, x + w)]
+        best = 0.0
+        for edge in (y, y + h):          # top and bottom borders
+            if edge <= 1 or edge >= fh - 1:
+                continue
+            line = float(np.median(np.abs(band[edge] - band[edge - 1])))
+            near = np.median(np.abs(np.diff(band[max(0, edge - 12):min(fh, edge + 12)], axis=0)), axis=1)
+            best = max(best, line / max(1.0, float(np.median(near))))
+        hits += best >= 3.0
+    return hits * 2 > len(frames) if frames else False

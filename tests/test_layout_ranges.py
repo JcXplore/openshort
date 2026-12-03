@@ -64,6 +64,20 @@ class TestSeamCaptions:
         assert all("{\\an5}" not in e for e in first_block)
         assert all(e.split(",,")[-1].startswith("{\\an5}") for e in second_block)
 
+    def test_streamer_third_puts_captions_on_its_own_seam(self, tmp_path):
+        got = layout_ranges.normalise([(0, 2.5, "TRACK"), (2.5, 4.0, "STREAMER"),
+                                       (4.0, 6.0, "STREAMER_HALF")])
+        ranges = layout_ranges.split_ranges(got)
+        assert ranges == [(2.5, 4.0, 1 / 3.0), (4.0, 6.0, 0.55)]
+        ev = self._events(tmp_path, ranges)
+        second_block = [e for e in ev if "three" in e]
+        assert second_block
+        for e in second_block:
+            margin_v = int(e.split(",")[7])
+            assert e.split(",,")[-1].startswith("{\\an8}")
+            assert 60 < margin_v < 96  # a third of PlayResY 288, less half a line
+        assert all(int(e.split(",")[7]) == 0 for e in ev if "one" in e)
+
     def test_no_ranges_changes_nothing(self, tmp_path):
         assert all("\\an5" not in e for e in self._events(tmp_path, None))
         assert all("\\an5" not in e for e in self._events(tmp_path, []))
@@ -90,6 +104,32 @@ class TestCaptionerReadsSidecar:
         monkeypatch.setattr(subtitles, "generate_ass", fake_generate_ass)
         main.auto_caption_clip(clip, _transcript([(" a", 0.0, 0.5)]), 0.0, 3.0)
         assert seen["split_ranges"] == [(0.0, 3.0)]
+
+    @pytest.mark.parametrize("layout,font,stroke,reveal", [
+        ("STREAMER_HALF", "Montserrat ExtraBold", 2, True),   # hormozi, thin stroke
+        ("STREAMER", "Montserrat ExtraBold", 2, True),
+        ("TRACK", "Anton", 4, False),                          # everyone else: default
+    ])
+    def test_streamer_clips_ship_with_hormozi(self, tmp_path, monkeypatch,
+                                              layout, font, stroke, reveal):
+        main = pytest.importorskip("main")
+        clip = str(tmp_path / "x.mp4")
+        open(clip, "wb").close()
+        layout_ranges.write(clip, [(0, 3, layout)])
+        seen = {}
+
+        def fake_generate_ass(*a, **kw):
+            seen.update(kw)
+            return False
+        monkeypatch.setattr(subtitles, "generate_ass", fake_generate_ass)
+        main.auto_caption_clip(clip, _transcript([(" a", 0.0, 0.5)]), 0.0, 3.0)
+        assert (seen["font_name"], seen["border_width"], seen["reveal"]) == (font, stroke, reveal)
+        # A derived file has no sidecar: the layout handed in decides.
+        seen.clear()
+        other = str(tmp_path / "hooked.mp4")
+        main.auto_caption_clip(other, _transcript([(" a", 0.0, 0.5)]), 0.0, 3.0,
+                               layout=layout_ranges.read(clip))
+        assert seen["font_name"] == font
 
 
 class TestRemapAcrossCut:
@@ -131,3 +171,26 @@ class TestLayoutEnvNone:
         assert app_module.layout_env(["none"]) == {"AUTO_LAYOUT": "0"}
         assert app_module.layout_env(["auto"]) == {"AUTO_LAYOUT": "1"}
         assert app_module.layout_env(["split"])["SPLIT_LAYOUT"] == "1"
+
+    def test_streamer_options_set_their_flags(self):
+        app_module = pytest.importorskip("app")
+        assert app_module.layout_env(["streamer"]) == {"STREAMER_HALF": "1"}
+        assert app_module.layout_env(["streamer_half"]) == {"STREAMER_HALF": "1"}
+
+
+def test_streamer_captions_sit_in_the_blur_under_the_webcam(tmp_path):
+    import camera_inset
+    import layout_ranges
+    # The real stream's webcam (389x241) in the 55% band of a 1080x1920 frame:
+    # 668 px of webcam from y=194, blur below it to 1056.
+    seam = camera_inset.streamer_caption_seam(1080, 1920, (0, 461, 389, 241), 0.55)
+    assert seam == round((194 + 668 + 1056) / 2 / 1920, 4)
+    assert camera_inset.streamer_caption_seam(1080, 1920, None, 0.55) is None
+    clip = str(tmp_path / "c.mp4")
+    layout_ranges.write(clip, [(0, 5, "STREAMER_HALF", None, seam), (5, 9, "STREAMER_HALF", None, None)])
+    got = layout_ranges.read(clip)
+    assert got[0]["seam"] == seam and "seam" not in got[1]
+    assert layout_ranges.split_ranges(got) == [(0.0, 5.0, seam), (5.0, 9.0, 0.55)]
+    # Carried through a recut; garbage dropped.
+    assert layout_ranges.remap(got, [{"start": 1, "end": 3}])[0]["seam"] == seam
+    assert "seam" not in layout_ranges.normalise([{"start": 0, "end": 1, "layout": "x", "seam": "9"}])[0]

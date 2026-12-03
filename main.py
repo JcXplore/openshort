@@ -32,6 +32,8 @@ import layout_picker
 import llm_backend
 import yt_account
 import twitch_signals
+import chat_signals
+import camera_inset
 from clip_selection import (build_transcript_windows, clip_count_targets,
                             clip_duration_bounds, dedupe_overlapping,
                             score_batches, shortlist_target,
@@ -1118,9 +1120,18 @@ def _download_youtube_video(url, output_dir=".", on_audio=None, allow_paid=True,
         }
         if ranged:
             from yt_dlp.utils import download_range_func
-            dl_opts['download_ranges'] = download_range_func(None, [(0, _range_cap)])
+            # A picked stretch hours into a stream: fetch from its start, not
+            # from 0 (the file then begins there; main cuts from that point).
+            _from = 0.0
+            if cap_minutes is None and os.environ.get("MAX_SOURCE_MINUTES", "").strip():
+                try:
+                    _from = max(0.0, float(os.environ.get("SOURCE_START_SECONDS", "0") or 0))
+                except ValueError:
+                    _from = 0.0
+            os.environ["SOURCE_FETCHED_FROM"] = f"{_from:.3f}"
+            dl_opts['download_ranges'] = download_range_func(None, [(_from, _range_cap)])
             print(f"✂️ Source is {'of unknown length' if not info.get('duration') else 'longer than the paid minutes'}"
-                  f": downloading only the first {_range_cap / 60:.0f} min.")
+                  f": downloading only {_from / 60:.0f}-{_range_cap / 60:.0f} min.")
         with yt_dlp.YoutubeDL(dl_opts) as ydl:
             if info.get('_type', 'video') == 'video' and info.get('formats'):
                 ydl.process_ie_result(info, download=True)
@@ -1306,7 +1317,7 @@ def finalize_clip_passthrough(input_video, final_output_video):
 
 
 def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=None,
-                      plan_only=False, mark=False):
+                      plan_only=False, mark=False, layout=None):
     """Burn the default caption style onto a finished clip.
 
     ``split_ranges``: (start, end) stretches, in clip seconds, rendered with
@@ -1332,6 +1343,9 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
 
     ``mark`` (free plan): the same ffmpeg also writes the served ``wm_`` copy
     of the captioned file, so mark_delivery finds it made.
+
+    ``layout``: the clip's layout_ranges (None reads the sidecar). It picks the
+    look: streamer-layout clips ship with subtitles.STREAMER_CAPTION_STYLE.
     """
     if os.environ.get("AUTO_CAPTIONS", "1").strip() == "0":
         return None
@@ -1339,7 +1353,10 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
         return None  # silent video: nothing to caption
     try:
         import subtitles as _subs
-        style = _subs.AUTO_CAPTION_STYLE
+        import layout_ranges as _layouts
+        if not layout:
+            layout = _layouts.read(clip_path)
+        style = _subs.auto_caption_style(layout)
         output_dir = os.path.dirname(clip_path)
         stem = os.path.basename(clip_path)
         generation_id = int(time.time())
@@ -1370,8 +1387,7 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
         out_path = os.path.join(output_dir, f"subtitled_{generation_id}_{stem}")
 
         if split_ranges is None:
-            import layout_ranges as _layouts
-            split_ranges = _layouts.split_ranges(_layouts.read(clip_path))
+            split_ranges = _layouts.split_ranges(layout)
         if not _subs.generate_ass(
                 transcript, clip_start, clip_end, ass_path,
                 split_ranges=split_ranges,
@@ -1380,7 +1396,8 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
                 font_name=style["font_name"], font_color=style["font_color"],
                 border_color=style["border_color"], border_width=style["border_width"],
                 highlight_color=style["highlight_color"], effect=style["effect"],
-                base_opacity=style["base_opacity"], uppercase=style["uppercase"]):
+                base_opacity=style["base_opacity"], uppercase=style["uppercase"],
+                reveal=style.get("reveal", False), shadow=style.get("shadow", 0)):
             print("   ℹ️ No words in range — clip ships without captions.")
             return None
 
@@ -2118,7 +2135,7 @@ def score_batch_size():
     return 3 if llm_backend.active() else 8
 
 
-def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
+def get_viral_clips(transcript_result, video_duration, viewer_clips=None, chat_moments=None):
     """Two-pass clip selection: score transcript windows, then detail the best.
 
     Windowing gives even coverage on long videos (a single call over the whole
@@ -2129,6 +2146,12 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
     ``viewer_clips`` (``twitch_signals.viewer_clips_for_job``): stretches the
     stream's own viewers clipped. They are shown to both passes on the windows
     that hold them, and the hottest windows are guaranteed a shortlist slot.
+
+    ``chat_moments`` (``chat_signals.MomentFetch.result``): where the stream's
+    chat went wild (or, without a chat replay, YouTube's "Most replayed"
+    peaks). When there are any, they LEAD: the windows around the strongest
+    ones are the shortlist and the transcript scoring pass is skipped, so a
+    moment chat exploded over is clipped even when nothing quotable was said.
     """
     language = str(transcript_result.get('language') or 'unknown')
     if llm_backend.active():
@@ -2162,8 +2185,18 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
         windows = build_transcript_windows(
             transcript_result, video_duration,
             window_seconds=max(90, int(max_secs * 1.5)))
-        print(f"   Built {len(windows)} scoring window(s).")
         costs = []
+        moments = [m for m in chat_moments or [] if float(m["at"]) <= float(video_duration or 0)]
+        if moments:
+            windows = chat_signals.moment_windows(
+                moments, transcript_result, video_duration,
+                window_seconds=max(90, int(max_secs * 1.5)),
+                count=shortlist_target(video_duration))
+            kind = "chat spike" if moments[0].get("source") == "chat" else "'Most replayed' peak"
+            print(f"   💬 Chat leads: clipping around the {len(windows)} strongest {kind}(s) "
+                  f"at {[w['chat_peak_at'] for w in windows]}s.")
+        else:
+            print(f"   Built {len(windows)} scoring window(s).")
 
         # --- Pass 1: score windows in batches, keep the highest-scoring ---
         scored = []
@@ -2185,6 +2218,10 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
             out = []
             for w in ws:
                 item = {"id": w["id"], "start": w["start"], "end": w["end"], "text": w["text"]}
+                if "chat_peak_at" in w:
+                    item["chat_peak_at"] = w["chat_peak_at"]
+                    item["chat_source"] = w["chat_source"]
+                    item["chat_rank"] = w["chat_rank"]
                 h = heat.get(w["id"])
                 if h:
                     item["viewers_clipped"] = h["clips"]
@@ -2198,7 +2235,8 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
                 video_duration=video_duration, language=language,
                 windows_json=json.dumps(_payload(ws), ensure_ascii=False))
 
-        for batch in score_batches(windows, SCORE_BATCH):
+        # Chat-led windows are already the shortlist: the audience ranked them.
+        for batch in ([] if moments else score_batches(windows, SCORE_BATCH)):
             scored.extend(_run_stage_split(
                 client, model_name, batch, _score_prompt,
                 gemini_worker.ScoreResponse, "windows", costs, "score"))
@@ -2209,8 +2247,8 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None):
         by_id = {w["id"]: w for w in windows}
         shortlist = [by_id[w["id"]] for w in scored[:target] if w.get("id") in by_id]
         if not shortlist:
-            shortlist = windows[:target]  # scoring returned nothing usable
-        if heat:
+            shortlist = windows[:target]  # chat-led, or scoring returned nothing usable
+        if heat and not moments:
             before = {w["id"] for w in shortlist}
             ranked = [by_id[w["id"]] for w in scored if w.get("id") in by_id] or windows
             shortlist = twitch_signals.promote_hot_windows(shortlist, ranked, heat, target)
@@ -2393,6 +2431,24 @@ def _viewer_hint(viewer_clips, offset, duration):
             "but still judge what you see and keep the time contract.\n")
 
 
+def _chat_hint(moments, offset, duration):
+    """Prompt lines naming where the chat went wild inside [offset,
+    offset+duration], in that file's own seconds, or "" when there is none."""
+    inside = [m for m in moments or [] if offset <= float(m["at"]) < offset + duration]
+    if not inside:
+        return ""
+    peaks = [round(float(m["at"]) - offset, 1) for m in inside[:15]]
+    if inside[0].get("source") == "chat":
+        what = ("CHAT_PEAKS (seconds of THIS video where the stream's live chat exploded, "
+                "strongest first; chat reacts a few seconds AFTER the moment): ")
+    else:
+        what = ("MOST_REPLAYED (seconds of THIS video viewers rewatched most, "
+                "strongest first): ")
+    return ("\n" + what + json.dumps(peaks) +
+            "\nThese are the moments the audience reacted to: build the clips around "
+            "them, each opening on the setup before its peak, and keep the time contract.\n")
+
+
 def _visual_pass(client, model_name, video_path, duration, language,
                  min_clips, max_clips, min_secs, max_secs, hint=""):
     """One vision call over one file. Returns ``(shorts, cost)``; ``shorts``
@@ -2442,7 +2498,8 @@ def _visual_pass(client, model_name, video_path, duration, language,
                 pass
 
 
-def get_visual_clips(video_path, video_duration, language="en", viewer_clips=None):
+def get_visual_clips(video_path, video_duration, language="en", viewer_clips=None,
+                     chat_moments=None):
     """Clip a SILENT video by vision: Gemini watches the footage and picks the
     most engaging visual moments (no transcript). Returns the same
     {"shorts", "cost_analysis"} shape as get_viral_clips, or None.
@@ -2503,7 +2560,8 @@ def get_visual_clips(video_path, video_duration, language="en", viewer_clips=Non
                     shorts, cost = _visual_pass(
                         client, model_name, proxy, round(s1 - s0, 3), language,
                         per_min, v_max_clips, v_min_secs, v_max_secs,
-                        hint=_viewer_hint(viewer_clips, s0, s1 - s0))
+                        hint=_viewer_hint(viewer_clips, s0, s1 - s0)
+                        + _chat_hint(chat_moments, s0, s1 - s0))
                 except gemini_worker.GeminiBlockedError:
                     raise
                 except Exception as e:
@@ -2630,6 +2688,26 @@ if __name__ == '__main__':
     viewer_clips = []
     if args.url and not args.skip_analysis and not args.prepare_only:
         viewer_clips = twitch_signals.viewer_clips_for_job(args.url, 0)
+    # Where the stream's chat went wild (YouTube chat replay, else "Most
+    # replayed"). Fetched in the background: a long stream's chat takes
+    # minutes, the download and transcription longer still.
+    chat = chat_signals.MomentFetch(
+        args.url if not args.skip_analysis and not args.prepare_only else None)
+    # A stream longer than the job's paid minutes used to get its first N
+    # minutes clipped; take the N minutes where chat went wildest instead.
+    # A stretch the user picked themselves (SOURCE_START_SECONDS) is kept.
+    _cap = (os.environ.get("MAX_SOURCE_MINUTES", "").strip()
+            or os.environ.get("SOURCE_CAP_MINUTES", "").strip())
+    if args.url and _cap and not os.environ.get("SOURCE_START_SECONDS", "").strip():
+        try:
+            _start = chat_signals.best_window(chat.raw(), float(_cap) * 60.0)
+        except ValueError:
+            _start = 0.0
+        if _start > 0:
+            print(f"💬 Clipping the {float(_cap):.0f} min where chat went wildest: "
+                  f"from {_start / 60:.0f} min into the stream.")
+            os.environ["MAX_SOURCE_MINUTES"] = _cap
+            os.environ["SOURCE_START_SECONDS"] = f"{_start:.1f}"
 
     # 1. Get Input Video
     if args.url:
@@ -2662,7 +2740,8 @@ if __name__ == '__main__':
                 early["transcript"] = t
                 if audio_duration and not speech_is_sparse(t, audio_duration):
                     early["clips"] = get_viral_clips(t, audio_duration,
-                                                     viewer_clips=viewer_clips)
+                                                     viewer_clips=viewer_clips,
+                                                     chat_moments=chat.result())
             except Exception as e:
                 print(f"   ℹ️ Early transcription skipped ({type(e).__name__}: {e}).")
                 early["transcript"] = early["clips"] = None
@@ -2711,8 +2790,14 @@ if __name__ == '__main__':
     # Quota-wall offer: only the first N minutes were paid for (see
     # cap_source_duration). Must run before anything reads the file.
     if os.environ.get("MAX_SOURCE_MINUTES", "").strip():
+        try:
+            # A ranged download already starts at the stretch (or part way to it).
+            _cut_at = (float(os.environ.get("SOURCE_START_SECONDS", "0") or 0)
+                       - float(os.environ.get("SOURCE_FETCHED_FROM", "0") or 0))
+        except ValueError:
+            _cut_at = 0.0
         input_video = cap_source_duration(input_video, os.environ["MAX_SOURCE_MINUTES"],
-                                          start_seconds=os.environ.get("SOURCE_START_SECONDS", 0))
+                                          start_seconds=max(0.0, _cut_at))
     elif os.environ.get("SOURCE_CAP_MINUTES", "").strip():
         # Whole-video metered job: never process more than was reserved.
         def _stamp(path):
@@ -2852,9 +2937,11 @@ if __name__ == '__main__':
             print("♻️ Using the clips Gemini picked while the video downloaded.")
             clips_data = early_clips
         elif transcript is not None:
-            clips_data = get_viral_clips(transcript, duration, viewer_clips=viewer_clips)
+            clips_data = get_viral_clips(transcript, duration, viewer_clips=viewer_clips,
+                                         chat_moments=chat.result())
         else:
-            clips_data = get_visual_clips(input_video, duration, viewer_clips=viewer_clips)
+            clips_data = get_visual_clips(input_video, duration, viewer_clips=viewer_clips,
+                                          chat_moments=chat.result())
 
         if not clips_data or 'shorts' not in clips_data:
             # Deliberately fail instead of reframing the whole video: that path
@@ -2879,6 +2966,18 @@ if __name__ == '__main__':
             metadata_file = os.path.join(output_dir, f"{video_title}_metadata.json")
             write_json_atomic(metadata_file, clips_data, indent=2)
             print(f"   Saved metadata to {metadata_file}")
+
+            # Streamer layout: find the webcam once on the whole stream, for
+            # every clip (camera_inset.lock_webcam). A one-minute clip of a dark
+            # stretch alone can hide the person from the face detectors.
+            if camera_inset.STREAMER:
+                try:
+                    lock = camera_inset.lock_webcam(input_video, output_dir)
+                    print(f"   🎮 Webcam locked for every clip: {lock}" if lock else
+                          "   🎮 No webcam found on the stream; clips find their own.")
+                except Exception as e:
+                    print(f"   ⚠️ Webcam lock failed ({type(e).__name__}: {e}); "
+                          f"clips find their own.")
 
             # 5. Process clips in parallel: each worker cuts + renders one
             # clip. Renders are mostly ffmpeg subprocesses (parallelize well);
@@ -2927,7 +3026,8 @@ if __name__ == '__main__':
                         plan = None
                         if (clip.get('viral_hook_text') or '').strip():
                             plan = auto_caption_clip(clip_final_path, transcript, start, end,
-                                                     split_ranges=split_ranges, plan_only=True)
+                                                     split_ranges=split_ranges, plan_only=True,
+                                                     layout=clip['layout_ranges'])
                         hooked = auto_hook_clip(clip_final_path, clip, captions=plan,
                                                 mark=os.environ.get("WATERMARK") == "1")
                         if hooked:
@@ -2937,7 +3037,7 @@ if __name__ == '__main__':
                         if not captioned:
                             captioned = auto_caption_clip(
                                 deliver_path, transcript, start, end,
-                                split_ranges=split_ranges,
+                                split_ranges=split_ranges, layout=clip['layout_ranges'],
                                 mark=os.environ.get("WATERMARK") == "1")
                         served = captioned or deliver_path
                         if os.environ.get("WATERMARK") == "1":

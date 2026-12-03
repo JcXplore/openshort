@@ -366,6 +366,7 @@ export default function MediaInput({ onProcess, isProcessing }) {
                                     <option value="auto">Auto (AI picks per video)</option>
                                     <option value="split">Two speakers stacked</option>
                                     <option value="screencast">Screen over presenter</option>
+                                    <option value="streamer_half">Streamer over gameplay</option>
                                     <option value="none">Single crop only</option>
                                 </select>
                             </div>

@@ -29,6 +29,8 @@ synthetic faces; ``detect_faces`` is the only part that touches pixels.
 """
 import threading
 
+import layout_ranges
+
 # All heights are fractions of the frame height (0 = top edge).
 TOP_MARGIN = 0.06       # status bar / "Following | For you" tabs
 BOTTOM_UI = 0.80        # caption + username block of TikTok / Reels
@@ -99,13 +101,15 @@ def caption_bands(ranges, window_start, window_end, has_captions=True):
     for r in ranges or []:
         try:
             s, e = max(float(r["start"]), window_start), min(float(r["end"]), window_end)
-            layout = str(r.get("layout", "")).lower()
         except (KeyError, TypeError, ValueError):
             continue
         if e <= s:
             continue
         covered += e - s
-        bands.add(SEAM_CAPTIONS if layout == "split" else BOTTOM_CAPTIONS)
+        seam = layout_ranges.seam_of(
+            (layout_ranges.normalise([r]) or [{"layout": ""}])[0])
+        bands.add(BOTTOM_CAPTIONS if seam is None else
+                  SEAM_CAPTIONS if seam == 0.5 else (seam - 0.08, seam + 0.08))
     # Any part of the window no range describes keeps the default captions.
     if covered < (window_end - window_start) - 1e-3:
         bands.add(BOTTOM_CAPTIONS)

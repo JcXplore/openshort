@@ -272,7 +272,8 @@ def apply_crop_overrides(xs, strategies, scene_boundaries, overrides,
 
 
 # Layouts whose crop is fixed for the whole scene: no camera trajectory.
-_STATIC_LAYOUTS = ('GENERAL', 'SPLIT', 'SCREENCAST', 'WIDE', 'INSET', 'ALTERNATE')
+_STATIC_LAYOUTS = ('GENERAL', 'SPLIT', 'SCREENCAST', 'WIDE', 'INSET', 'ALTERNATE',
+                   'STREAMER', 'STREAMER_HALF')
 
 # Decode only the frames the trajectory runs a detector on (see
 # _detection_frames). SPARSE_TRAJECTORY=0 pipes every frame again.
@@ -807,6 +808,50 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
     if inset_count:
         print(f"   📹 Camera-inset layout on {inset_count} scene(s)")
 
+    # Creator over gameplay: asked for by the user, so it does not wait for
+    # Gemini to call the clip a screencast. Every scene the webcam is in takes
+    # it; scenes without the webcam keep whatever was decided above.
+    streamer_count = 0
+    person = rect = None
+    lock = camera_inset.read_lock(input_video) if camera_inset.STREAMER else None
+    if lock:
+        # Found once on the whole stream by the job (camera_inset.lock_webcam).
+        inset, person, rect = lock["box"], lock["person"], lock["rect"]
+    if camera_inset.STREAMER and orig_w > orig_h:
+        if not inset:
+            try:
+                inset = camera_inset.detect(input_video)
+            except Exception as e:
+                print(f"   ⚠️ Webcam check failed ({e}) — streamer layout skipped.")
+        if inset and not lock:
+            try:
+                person = camera_inset.subject(input_video)
+            except Exception as e:
+                print(f"   ⚠️ Face check failed ({e}) — framing the webcam box.")
+        for scene_idx, (start_f, end_f) in enumerate(scene_boundaries) if inset else ():
+            if lock:
+                # The webcam was found on the whole stream and a stream's
+                # webcam does not move. Checking each scene failed on dark
+                # gameplay (the border fades) and the clip flipped layouts
+                # every few seconds; the user wants one look throughout.
+                here = True
+            elif rect:
+                here = camera_inset.rect_present(
+                    camera_inset._gray_frames(input_video, 3, start_f, end_f), rect)
+            else:
+                here = camera_inset.present_in_scene(input_video, inset, start_f, end_f)
+            if not here:
+                continue
+            strategies[scene_idx] = camera_inset.STREAMER_STRATEGY
+            insets[start_f] = inset
+            splits.pop(start_f, None)
+            alternates.pop(start_f, None)
+            streamer_count += 1
+        if streamer_count:
+            print(f"   🎮 Streamer layout on {streamer_count} scene(s) (webcam {inset})")
+        else:
+            print("   🎮 Streamer layout asked for, but no webcam found in a corner.")
+
     # The crop geometry comes from the SOURCE dims only — SmoothedCameraman
     # derives crop_width/crop_height from video_width/video_height and never
     # reads the output pair. So out_w/out_h being the (possibly upscaled)
@@ -863,6 +908,7 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
         # the ffmpeg one; every other layout is its filtergraph.
         specs = []
         bands = {}  # WIDE scene start -> (top, bottom) of its picture
+        seams = {}  # STREAMER scene start -> caption line (frame fraction)
         for idx, (start_f, end_f, strategy) in enumerate(ranges):
             ss = start_f / fps
             dur = (end_f - start_f) / fps
@@ -871,6 +917,12 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
             if strategy == 'INSET':
                 graph = camera_inset.inset_filtergraph(
                     orig_w, orig_h, out_w, out_h, insets.get(start_f, inset))
+            elif strategy in ('STREAMER', 'STREAMER_HALF'):
+                graph = camera_inset.streamer_filtergraph(
+                    orig_w, orig_h, out_w, out_h, insets.get(start_f, inset),
+                    camera_inset.STREAMER_RATIO, person, rect)
+                seams[start_f] = camera_inset.streamer_caption_seam(
+                    out_w, out_h, rect, camera_inset.STREAMER_RATIO)
             elif strategy == 'SCREENCAST':
                 graph = screencast_layout.screencast_filtergraph(
                     orig_w, orig_h, out_w, out_h, *screencasts[start_f])
@@ -930,7 +982,7 @@ def render(input_video, final_output_video, aspect_ratio, content_ranges=None,
     # Tell the caption pass which stretches are stacked, and the hook where a
     # WIDE picture sits (see layout_ranges).
     layout_ranges.write(final_output_video,
-                        [(s / fps, e / fps, strategy, bands.get(s))
+                        [(s / fps, e / fps, strategy, bands.get(s), seams.get(s))
                          for s, e, strategy in ranges])
     print(f"   ✅ Clip saved to {final_output_video}")
     return True

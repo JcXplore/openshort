@@ -71,10 +71,14 @@ def _graphs():
             W, H, OW, OH, (1500, 400), (0, 1250)),
         "split": split_layout.split_filtergraph(W, H, OW, OH, (500, 450), (1400, 500)),
         "inset": camera_inset.inset_filtergraph(W, H, OW, OH, (1500, 760, 380, 280)),
+        "streamer": camera_inset.streamer_filtergraph(W, H, OW, OH, (1500, 760, 380, 280)),
+        "streamer_half": camera_inset.streamer_filtergraph(
+            W, H, OW, OH, (40, 700, 420, 340), 0.55),
     }
 
 
-@pytest.mark.parametrize("name", ["general", "wide", "wide_zoom", "focus", "screencast", "split", "inset"])
+@pytest.mark.parametrize("name", ["general", "wide", "wide_zoom", "focus", "screencast", "split", "inset",
+                                  "streamer", "streamer_half"])
 def test_layout_matches_ffmpeg(source, tmp_path, name):
     graph = _graphs()[name]
     ref, got = str(tmp_path / "ref.mp4"), str(tmp_path / "got.mp4")

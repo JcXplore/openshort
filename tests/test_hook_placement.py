@@ -91,6 +91,12 @@ class TestCaptionBands:
         ranges = [{"start": 0, "end": 10, "layout": "split"}]
         assert hp.caption_bands(ranges, 0, 5) == [hp.SEAM_CAPTIONS]
 
+    def test_streamer_seams(self):
+        third = hp.caption_bands([{"start": 0, "end": 10, "layout": "streamer"}], 0, 5)
+        assert len(third) == 1 and third[0][0] < 1 / 3.0 < third[0][1]
+        half = hp.caption_bands([{"start": 0, "end": 10, "layout": "streamer_half"}], 0, 5)
+        assert len(half) == 1 and half[0][0] < 0.55 < half[0][1]
+
     def test_window_that_crosses_a_cut_gets_both(self):
         ranges = [{"start": 0, "end": 3, "layout": "split"},
                   {"start": 3, "end": 9, "layout": "track"}]

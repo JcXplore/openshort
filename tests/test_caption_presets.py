@@ -79,3 +79,20 @@ def test_preset_fills_only_fields_not_sent():
                                     if k not in req.model_fields_set})
     assert merged.highlight_color == "#00FF00"
     assert merged.reveal is True and merged.font_name == "Montserrat ExtraBold"
+
+
+def test_a_word_longer_than_a_line_shrinks_instead_of_running_off(tmp_path):
+    import subtitles
+    out = tmp_path / "s.ass"
+    words = [{"word": " motherfucker", "start": 0.0, "end": 0.8},
+             {"word": " yes", "start": 1.5, "end": 1.9}]
+    t = {"language": "en", "segments": [{"start": 0.0, "end": 1.9, "words": words}]}
+    p = dict(subtitles.CAPTION_PRESETS["hormozi"]); p.pop("style")
+    p["fontsize"] = p.pop("font_size")
+    assert subtitles.generate_ass(t, 0.0, 2.0, str(out), **p)
+    ev = [l for l in out.read_text(encoding="utf-8-sig").splitlines() if l.startswith("Dialogue:")]
+    long_ev = [e for e in ev if "MOTHERFUCKER" in e]
+    short_ev = [e for e in ev if "YES" in e]
+    # 12 letters at 9 a line, with a margin: 37 * 9 / 12 * 0.92 = 25 (37 = 44 * 0.85).
+    assert long_ev and all("\\fs25" in e for e in long_ev)
+    assert short_ev and not any(re.search(r"\\fs\d", e) for e in short_ev)

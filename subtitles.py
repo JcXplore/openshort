@@ -288,7 +288,7 @@ CAPTION_PRESETS = {
                 "uppercase": True, "max_chars": 16},
     # Words appear as they are spoken, yellow active word, shadow.
     "hormozi": {**_PRESET_BASE, "font_name": "Montserrat ExtraBold", "font_size": 44,
-                "highlight_color": "#FFE500", "border_width": 4, "shadow": 2,
+                "highlight_color": "#FFE500", "border_width": 2, "shadow": 2,
                 "effect": "pop", "uppercase": True, "reveal": True, "max_chars": 9},
     # Solid box behind the active word (CapCut / Submagic).
     "pill": {**_PRESET_BASE, "font_name": "Montserrat ExtraBold", "font_size": 44,
@@ -307,6 +307,19 @@ CAPTION_PRESETS = {
               "effect": "none", "uppercase": False, "base_opacity": 0.7,
               "max_chars": 12},
 }
+
+# What a streamer-layout clip ships with: the hormozi look (words appear as
+# they are spoken), picked on a real stream clip over the default.
+STREAMER_CAPTION_STYLE = {**AUTO_CAPTION_STYLE, **CAPTION_PRESETS["hormozi"]}
+STREAMER_LAYOUTS = ("streamer", "streamer_half")
+
+
+def auto_caption_style(layout):
+    """The automatic caption look for a clip with these layout_ranges."""
+    if any(str(r.get("layout", "")).lower() in STREAMER_LAYOUTS for r in layout or []):
+        return STREAMER_CAPTION_STYLE
+    return AUTO_CAPTION_STYLE
+
 
 # Characters per line at font size 44, per font (Anton is condensed,
 # Montserrat wide). Mirrors lineBudget in SubtitleModal.jsx.
@@ -416,10 +429,20 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
     # (start, end) in clip seconds (layout_ranges.split_ranges); the style's
     # own alignment still rules everywhere else. Only the ASS path can do
     # this: SRT burns carry one alignment for the whole file.
-    seam_ranges = [(float(a), float(b)) for a, b in (split_ranges or [])]
+    # A seam off mid-frame (creator over gameplay at 1/3) comes as a third
+    # element; there the line is top-anchored (\an8) and the event's own
+    # MarginV puts its middle on the seam.
+    seam_ranges = [(float(r[0]), float(r[1]), float(r[2]) if len(r) > 2 else 0.5)
+                   for r in (split_ranges or [])]
 
     def seam_prefix(t):
-        return "{\\an5}" if any(a <= t < b for a, b in seam_ranges) else ""
+        """(inline override, event MarginV) for a word starting at ``t``."""
+        for a, b, seam in seam_ranges:
+            if a <= t < b:
+                if seam == 0.5:
+                    return "{\\an5}", 0
+                return "{\\an8}", max(1, round(seam * 288 - final_fontsize / 2))
+        return "", 0
 
     safe_font = _sanitize_font_name(font_name)
     base_opacity = _clamp_number(base_opacity, 0.05, 1.0, 1.0)
@@ -513,21 +536,34 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
             if ev_end <= ev_start:
                 continue
 
+            # A word longer than a line ("MOTHERFUCKER" at 9 chars a line)
+            # ran off both edges of the frame. Shrink that block to fit; it is
+            # re-applied after every \r, which resets to the style's size.
+            length = len(" ".join(w['word'] for w in block))
+            budget = line_budget(font_name, fontsize)
+            # 0.92: the budget is a whole line; fitted text kept touching both edges.
+            fit = (f"\\fs{max(8, int(final_fontsize * budget / length * 0.92))}"
+                   if length > budget else "")
+            reset = f"{{\\r{fit}}}"
             parts = []
             for j, other in enumerate(block):
                 text = _escape_ass_text(other['word'])
                 if uppercase:
                     text = text.upper()
                 if j == i:
-                    parts.append(f"{active_prefix}{text}{{\\r}}")
+                    parts.append(f"{active_prefix}{{{fit}}}{text}{reset}" if fit
+                                 else f"{active_prefix}{text}{reset}")
                 elif reveal and j > i:
-                    parts.append(f"{{\\alpha&HFF&}}{text}{{\\r}}")
+                    parts.append(f"{{\\alpha&HFF&}}{text}{reset}")
                 else:
                     parts.append(text)
 
+            prefix, margin_v_ev = seam_prefix(ev_start)
+            if fit:
+                prefix += f"{{{fit}}}"
             events.append(
-                f"Dialogue: 0,{_ass_time(ev_start)},{_ass_time(ev_end)},Default,,0,0,0,,"
-                f"{seam_prefix(ev_start)}{' '.join(parts)}"
+                f"Dialogue: 0,{_ass_time(ev_start)},{_ass_time(ev_end)},Default,,0,0,{margin_v_ev},,"
+                f"{prefix}{' '.join(parts)}"
             )
 
     if not events:

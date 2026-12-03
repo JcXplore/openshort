@@ -307,6 +307,13 @@ CLIP RULES:
 - When a window has `viewer_moments` ([start, end] stretches the stream's
   viewers clipped), the best clip of that window should cover the strongest
   of them, opening a few seconds before it so the moment has its setup.
+- When a window has `chat_peak_at` (seconds), the stream's audience reacted
+  hardest there: `chat_source` "chat" means the live chat exploded, which
+  happens a few seconds AFTER the moment itself; "most_replayed" means viewers
+  rewatched that second. That window was chosen BECAUSE of the reaction, so
+  return a clip from it that contains `chat_peak_at`, opening on the setup
+  before it, even if the words around it look thin (screams, laughter and
+  gameplay are the point). `chat_rank` 1 is the strongest reaction.
 - Do not cut in the middle of a word or phrase.
 - No generic intros/outros unless they are the hook.
 - STANDS ALONE: the clip must make sense to someone who has seen nothing else.
