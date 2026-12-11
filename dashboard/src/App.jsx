@@ -1202,7 +1202,8 @@ function App() {
         // Sent explicitly both ways: absent means off for raw API callers,
         // but the dashboard always states the user's choice.
         auto_hook: data.autoHook ? '1' : '0',
-        auto_hook_style: data.autoHook ? (data.autoHookStyle || 'outline') : null,
+        // One hook look for every clip (hooks.py "headline").
+        auto_hook_style: data.autoHook ? 'headline' : null,
         // 'auto' travels too: a self-host runs with AUTO_LAYOUT off, and there
         // leaving it out silently meant "no layout" (stream VODs got a plain crop).
         layouts: data.layout || null,

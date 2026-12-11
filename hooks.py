@@ -221,7 +221,111 @@ HOOK_STYLES = {
     "outline": {"box": (0, 0, 0, 0),         "text": (255, 255, 255), "outline": ((0, 0, 0), 8), "shadow": False},
     # No box: yellow text with black outline.
     "outline_yellow": {"box": (0, 0, 0, 0),  "text": (255, 214, 0),   "outline": ((0, 0, 0), 8), "shadow": False},
+    # The one look every auto hook uses (research: reports/"Short video text
+    # hook design"): the captions' face in capitals, white with a black
+    # outline and a soft shadow, no box, one key word in the caption yellow.
+    "headline": {"box": (0, 0, 0, 0),        "text": (255, 255, 255), "outline": ((0, 0, 0), 0), "shadow": True,
+                 "font": PILL_FONT_PATH, "headline": True},
 }
+
+HEADLINE_STYLE = "headline"
+# The captions' highlight (subtitles hormozi #FFE500).
+HEADLINE_KEY_COLOR = (255, 229, 0)
+# Letter size as a share of the frame width (~97 px at 1080: a 7-word hook
+# on two lines, as approved) and the widest a line may run (TikTok keeps its
+# buttons in the outer ~11% each side).
+HEADLINE_SIZE = 0.09
+HEADLINE_WIDTH = 0.83
+HEADLINE_MAX_LINES = 2
+
+_STOPWORDS = set("""A AN AND ARE AS AT BE BUT BY FOR FROM HAS HAVE HE HER HIS I IF IN IS IT
+ITS JUST ME MY NO NOT OF OH ON OR OUR SHE SO THAT THE THEIR THEM THEN THERE THEY THIS
+TO UP US WAS WE WERE WHAT WHEN WHO WHY WILL WITH YOU YOUR""".split())
+
+
+def _bare(word):
+    """A word without its punctuation, in capitals, for matching."""
+    return re.sub(r"[^\w$%]", "", word, flags=re.UNICODE).upper()
+
+
+def headline_keyword(text, keyword=None):
+    """The word of ``text`` drawn in yellow: ``keyword`` when it is one of the
+    words, else a number (a figure lands hardest), else the longest word that
+    is not filler (the later one on a tie: hooks build to their noun)."""
+    words = [_bare(w) for w in text.split()]
+    words = [w for w in words if w]
+    if keyword and _bare(keyword) in words:
+        return _bare(keyword)
+    figures = [w for w in words if any(c.isdigit() for c in w)]
+    if figures:
+        return figures[0]
+    content = [w for w in words if w not in _STOPWORDS] or words
+    best = None
+    for w in content:
+        if best is None or len(w) >= len(best):
+            best = w
+    return best
+
+
+def _draw_headline(text, frame_width, output_image_path, font_scale=1.0, keyword=None):
+    """The headline look: capitals, at most two centred lines, white with a
+    black outline and a soft shadow, the key word yellow. Shrinks (to 70%)
+    before it would need a third line; a hook still too long for two lines
+    at that size (9-10 words) takes three. Returns (path, w, h)."""
+    text = " ".join(text.upper().split())
+    key = headline_keyword(text, keyword)
+    max_w = int(frame_width * HEADLINE_WIDTH)
+    draw = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    size = int(frame_width * HEADLINE_SIZE * font_scale)
+    while True:
+        font = ImageFont.truetype(PILL_FONT_PATH, size)
+        emoji_font = _load_emoji_font(size) if _EMOJI_RE.search(text) else None
+        lines, cur = [], []
+        for word in text.split():
+            if cur and _measure_width(draw, " ".join(cur + [word]), font, emoji_font) > max_w:
+                lines.append(cur)
+                cur = []
+            cur.append(word)
+        if cur:
+            lines.append(cur)
+        widest = max(_measure_width(draw, " ".join(l), font, emoji_font) for l in lines)
+        floor = int(frame_width * HEADLINE_SIZE * font_scale * 0.7)
+        if (len(lines) <= HEADLINE_MAX_LINES and widest <= max_w) or size <= floor:
+            break
+        size = max(floor, int(size * 0.92))
+    if emoji_font is None and _EMOJI_RE.search(text):
+        lines = [[w for w in (_EMOJI_RE.sub("", w) for w in l) if w] for l in lines]
+        lines = [l for l in lines if l]
+
+    stroke = max(2, round(size * 0.075))
+    shadow = max(2, round(size * 0.055))
+    pad = stroke + shadow * 3
+    ascent, descent = font.getmetrics()
+    line_h = ascent + descent
+    gap = int(size * 0.08)
+    space = draw.textlength(" ", font=font)
+    widths = [_measure_width(draw, " ".join(l), font, emoji_font) for l in lines]
+    w = int(max(widths)) + 2 * pad
+    h = line_h * len(lines) + gap * (len(lines) - 1) + 2 * pad
+
+    def paint(img, offset, colour_of, outline):
+        d = ImageDraw.Draw(img)
+        y = pad + offset
+        for words, lw in zip(lines, widths):
+            x = pad + offset + (w - 2 * pad - lw) / 2.0
+            for word in words:
+                _draw_mixed(img, d, (x, y), word, font, emoji_font,
+                            fill=colour_of(word), outline=outline)
+                x += _measure_width(d, word, font, emoji_font) + space
+            y += line_h + gap
+
+    shade = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    paint(shade, shadow, lambda _w: (0, 0, 0, 150), ((0, 0, 0, 150), stroke))
+    img = shade.filter(ImageFilter.GaussianBlur(shadow * 0.8))
+    paint(img, 0, lambda word: HEADLINE_KEY_COLOR if _bare(word) == key else (255, 255, 255),
+          ((0, 0, 0), stroke))
+    img.save(output_image_path)
+    return output_image_path, w, h
 
 
 def _draw_pills(lines, font, emoji_font, font_size, box_fill, text_fill, output_image_path):
@@ -255,7 +359,7 @@ def _draw_pills(lines, font, emoji_font, font_size, box_fill, text_fill, output_
 
 
 def create_hook_image(text, target_width, output_image_path="hook_overlay.png", font_scale=1.0, style="pill",
-                      font=None):
+                      font=None, keyword=None):
     """
     Generates a hook overlay image using pixel-based wrapping.
     target_width: The max width the box should occupy (e.g. 85% of video)
@@ -264,6 +368,10 @@ def create_hook_image(text, target_width, output_image_path="hook_overlay.png", 
     download_font_if_needed()
 
     look = HOOK_STYLES.get(style, HOOK_STYLES["pill"])
+    if look.get("headline"):
+        # target_width is 90% of the frame (add_hook_to_video).
+        return _draw_headline(text, round(target_width / 0.9), output_image_path,
+                              font_scale=font_scale, keyword=keyword)
     box_fill = look["box"]
     text_fill = look["text"]
     outline = look["outline"]
@@ -484,7 +592,7 @@ def _auto_place(video_path, text, target_box_width, hook_filename, font_scale, s
 
 def add_hook_to_video(video_path, text, output_path, position="top", font_scale=1.0, duration=None, style="pill",
                       also=None, font=None, layout_ranges=None, has_captions=True,
-                      mark=None):
+                      mark=None, keyword=None, center_y=None):
     """
     Overlays text hook onto video.
     position: 'top', 'center', 'bottom', or 'auto' (hook_placement: off the
@@ -496,6 +604,9 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
       the clip's own ``.layout.json`` sidecar.
     font_scale: float multiplier (1.0 = default)
     style: hook look (see HOOK_STYLES)
+    keyword: the word the headline style draws yellow (headline_keyword)
+    center_y: the hook's middle as a share of the frame height, overriding
+      ``position`` (a streamer clip's caption line, layout_ranges seam)
     also: optional (vf, path): ALSO write ``path`` = the hooked picture with
       ``vf`` applied (the captions), from the same decode. The editor
       re-captions from the hooked-only picture, but most clips are never
@@ -542,9 +653,9 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
     
     try:
         img_path, box_w, box_h = create_hook_image(text, target_box_width, hook_filename, font_scale=font_scale, style=style,
-                                                       font=font)
+                                                       font=font, keyword=keyword)
         placed = None
-        if position == "auto":
+        if position == "auto" and center_y is None:
             placed = _auto_place(video_path, text, target_box_width, hook_filename, font_scale,
                                  style, font, video_width, video_height, duration,
                                  layout_ranges, has_captions, (box_w, box_h))
@@ -556,6 +667,9 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
         
         if placed:
             overlay_y = placed["y_px"]
+        elif center_y is not None:
+            overlay_y = max(0, min(video_height - box_h,
+                                   int(round(float(center_y) * video_height - box_h / 2))))
         elif position == "center":
             overlay_y = (video_height - box_h) // 2
         elif position == "bottom":
@@ -568,7 +682,10 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
         # 4. FFmpeg Command
         print(f"🎬 Overlaying hook: '{text}' at {overlay_x},{overlay_y}")
         
-        overlay = _overlay_graph(overlay_x, overlay_y, duration)
+        # The headline pops in and fades out; the older looks stay still.
+        animate = bool(HOOK_STYLES.get(style, {}).get("headline"))
+        size = (box_w, box_h) if animate else None
+        overlay = _overlay_graph(overlay_x, overlay_y, duration, size)
         tail = _encode_tail()
         lazy = also is not None and LAZY
         hooked_out = [] if lazy else ['-map', '[h]', '-map', '0:a?', *tail, output_path]
@@ -582,7 +699,7 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
             ffmpeg_cmd = [
                 'ffmpeg', '-y',
                 '-i', video_path,
-                '-i', img_path,
+                *_image_input(img_path, size),
                 '-i', logo_path,
                 '-filter_complex', graph,
                 *hooked_out,
@@ -596,13 +713,13 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
             ffmpeg_cmd = [
                 'ffmpeg', '-y',
                 '-i', video_path,
-                '-i', img_path,
+                *_image_input(img_path, size),
                 '-filter_complex', graph,
                 *hooked_out,
                 '-map', '[s]', '-map', '0:a?', *tail, extra_path,
             ]
         else:
-            ffmpeg_cmd = _overlay_cmd(video_path, img_path, overlay, output_path)
+            ffmpeg_cmd = _overlay_cmd(video_path, img_path, overlay, output_path, size)
 
         outputs = [] if lazy else [output_path]
         if also:
@@ -615,12 +732,12 @@ def add_hook_to_video(video_path, text, output_path, position="top", font_scale=
                                                 result.stdout, result.stderr)
         if lazy:
             try:
-                _write_recipe(output_path, video_path, img_path, overlay_x, overlay_y, duration)
+                _write_recipe(output_path, video_path, img_path, overlay_x, overlay_y, duration, size)
                 print(f"✅ Hook added to {also[1]} ({os.path.basename(output_path)} on demand)")
             except Exception as e:
                 # No recipe, no on-demand file: encode the hooked picture now.
                 print(f"⚠️ Hook recipe not kept ({e}); encoding {output_path} now")
-                cmd = _overlay_cmd(video_path, img_path, overlay, output_path)
+                cmd = _overlay_cmd(video_path, img_path, overlay, output_path, size)
                 done = _run_encode(cmd, video_path, [output_path])
                 if done.returncode != 0 and not finished_before_crash(done, [output_path]):
                     raise subprocess.CalledProcessError(done.returncode, cmd,
@@ -653,9 +770,29 @@ LAZY = os.environ.get("HOOK_LAZY", "1").strip() != "0"
 RECIPE_PREFIX = ".hookrecipe_"
 
 
-def _overlay_graph(x, y, duration):
-    return (f"[0:v][1:v]overlay={x}:{y}"
-            + (f":enable='between(t,0,{float(duration)})'" if duration else ""))
+# Pop in from 80% over 150 ms, fade out over the last 120 ms.
+POP_SECONDS, FADE_SECONDS = 0.15, 0.12
+
+
+def _overlay_graph(x, y, duration, size=None):
+    """The overlay at (x, y). With ``size`` (the image's w, h) and a
+    duration, the hook pops in around its own centre and fades out; that
+    needs the image looped (``_image_input``)."""
+    if not (size and duration):
+        return (f"[0:v][1:v]overlay={x}:{y}"
+                + (f":enable='between(t,0,{float(duration)})'" if duration else ""))
+    w, h = (int(v) for v in size)
+    d = float(duration)
+    grow = f"min(1,0.8+0.2*t/{POP_SECONDS})"
+    return (f"[1:v]format=rgba,scale=w='trunc(iw*{grow}/2)*2':h='trunc(ih*{grow}/2)*2':eval=frame,"
+            f"fade=t=out:st={max(0.0, d - FADE_SECONDS):g}:d={FADE_SECONDS}:alpha=1[hk];"
+            f"[0:v][hk]overlay=x='{x + w / 2:g}-w/2':y='{y + h / 2:g}-h/2':shortest=1"
+            f":enable='between(t,0,{d:g})'")
+
+
+def _image_input(img_path, size=None):
+    """ffmpeg input args for the overlay image: looped when it animates."""
+    return (['-loop', '1'] if size else []) + ['-i', img_path]
 
 
 def _encode_tail():
@@ -663,8 +800,8 @@ def _encode_tail():
             '-movflags', '+faststart']
 
 
-def _overlay_cmd(video_path, img_path, overlay, output_path):
-    return ['ffmpeg', '-y', '-i', video_path, '-i', img_path,
+def _overlay_cmd(video_path, img_path, overlay, output_path, size=None):
+    return ['ffmpeg', '-y', '-i', video_path, *_image_input(img_path, size),
             '-filter_complex', overlay, *_encode_tail(), output_path]
 
 
@@ -687,7 +824,7 @@ def has_recipe(output_dir, hooked_name):
     return os.path.exists(recipe_paths(output_dir, hooked_name)[0])
 
 
-def _write_recipe(output_path, video_path, img_path, x, y, duration):
+def _write_recipe(output_path, video_path, img_path, x, y, duration, size=None):
     """Keep what it takes to encode ``output_path`` later: the overlay image
     and where it went. The source must sit in the same directory."""
     output_dir = os.path.dirname(output_path)
@@ -697,7 +834,7 @@ def _write_recipe(output_path, video_path, img_path, x, y, duration):
     shutil.copyfile(img_path, png_path)
     with open(json_path, "w") as f:
         json.dump({"source": os.path.basename(video_path), "x": x, "y": y,
-                   "duration": duration}, f)
+                   "duration": duration, **({"size": list(size)} if size else {})}, f)
 
 
 def materialize(output_dir, hooked_name):
@@ -722,13 +859,15 @@ def materialize(output_dir, hooked_name):
     try:
         x, y = int(r["x"]), int(r["y"])
         duration = float(r["duration"]) if r.get("duration") else None
+        size = tuple(int(v) for v in r["size"]) if r.get("size") else None
     except (KeyError, TypeError, ValueError):
         return False
     if not (-20000 <= x <= 20000 and -20000 <= y <= 20000) or (
-            duration is not None and not 0 < duration < 86400):
+            duration is not None and not 0 < duration < 86400) or (
+            size is not None and (len(size) != 2 or not all(0 < v <= 20000 for v in size))):
         return False
     tmp = os.path.join(output_dir, f".part_{uuid.uuid4().hex[:8]}_{hooked_name}")
-    cmd = _overlay_cmd(source, png_path, _overlay_graph(x, y, duration), tmp)
+    cmd = _overlay_cmd(source, png_path, _overlay_graph(x, y, duration, size), tmp, size)
     try:
         result = _run_encode(cmd, source, [tmp])
         if result.returncode != 0 and not finished_before_crash(result, [tmp]):

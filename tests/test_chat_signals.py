@@ -6,6 +6,7 @@ import random
 import pytest
 
 import chat_signals as cs
+from clip_selection import shortlist_target as cs_target
 
 
 def _line(t, author, *runs):
@@ -142,14 +143,26 @@ class TestChatLeadsSelection:
              "words": [w for w in words if s <= w["start"] < s + 60]} for s in range(0, 1800, 60)]}
         return main.get_viral_clips(transcript, 1800.0, chat_moments=chat_moments), stages
 
-    def test_chat_spikes_are_the_shortlist_and_skip_scoring(self, monkeypatch):
+    def test_chat_spikes_lead_and_the_transcript_fills_the_rest(self, monkeypatch):
         moments = [{"at": 1500.0, "source": "chat", "z": 9}, {"at": 300.0, "source": "chat", "z": 7}]
         result, stages = self._run(monkeypatch, moments)
-        assert "score" not in stages
         detail = stages["detail"]
-        assert [w["chat_peak_at"] for w in detail] == [300.0, 1500.0]
-        assert all(w["start"] < w["chat_peak_at"] < w["end"] for w in detail)
-        assert len(result["shorts"]) == 2
+        peaks = [w for w in detail if "chat_peak_at" in w]
+        assert [w["chat_peak_at"] for w in peaks] == [300.0, 1500.0]
+        assert all(w["start"] < w["chat_peak_at"] < w["end"] for w in peaks)
+        # 2 spikes in 30 min used to mean 2 clips: transcript windows top it up,
+        # none of them overlapping a spike's window.
+        fill = [w for w in detail if "chat_peak_at" not in w]
+        assert len(detail) == cs_target(1800.0) and fill
+        assert all(not (f["start"] < p["end"] and p["start"] < f["end"]) for f in fill for p in peaks)
+        assert "score" in stages
+        assert len(result["shorts"]) >= 2
+
+    def test_enough_chat_spikes_skip_scoring(self, monkeypatch):
+        moments = [{"at": 60.0 + 170 * i, "source": "chat", "z": 9 - i * 0.1} for i in range(10)]
+        _result, stages = self._run(monkeypatch, moments)
+        assert "score" not in stages
+        assert all("chat_peak_at" in w for w in stages["detail"])
 
     def test_without_moments_the_transcript_still_decides(self, monkeypatch):
         _result, stages = self._run(monkeypatch, [])

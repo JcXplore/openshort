@@ -171,6 +171,8 @@ def reground(clip_path, clip, transcript, start, end) -> Optional[dict]:
         before = {"viral_hook_text": clip.get("viral_hook_text"),
                   "video_title_for_youtube_short": clip.get("video_title_for_youtube_short")}
         clip["viral_hook_text"] = hook
+        # The old hook's highlighted word belongs to the old hook.
+        clip["hook_keyword"] = str(answer.get("hook_keyword") or "").strip()[:40]
         if title:
             clip["video_title_for_youtube_short"] = title[:100]
         clip["hook_grounding"] = {

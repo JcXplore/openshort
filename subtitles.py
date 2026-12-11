@@ -309,8 +309,11 @@ CAPTION_PRESETS = {
 }
 
 # What a streamer-layout clip ships with: the hormozi look (words appear as
-# they are spoken), picked on a real stream clip over the default.
-STREAMER_CAPTION_STYLE = {**AUTO_CAPTION_STYLE, **CAPTION_PRESETS["hormozi"]}
+# they are spoken), picked on a real stream clip over the default, at 65% of
+# its size so two short words fit one line inside the blur strip under the
+# webcam (the full size stacked them over the face and the game).
+STREAMER_CAPTION_STYLE = {**AUTO_CAPTION_STYLE, **CAPTION_PRESETS["hormozi"],
+                          "font_size": 29, "max_chars": 14}
 STREAMER_LAYOUTS = ("streamer", "streamer_half")
 
 
@@ -389,7 +392,7 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
                  highlight_color="#FFD700", bg_color="#000000", bg_opacity=0.0,
                  effect="none", base_opacity=1.0, uppercase=False,
                  margin_v=SAFE_MARGIN_V, split_ranges=None,
-                 reveal=False, shadow=0):
+                 reveal=False, shadow=0, hide_before=0.0):
     """
     Generates a karaoke-style ASS file: each block is shown like the SRT path,
     but the currently spoken word is rendered in highlight_color (modern
@@ -534,6 +537,10 @@ def generate_ass(transcript, clip_start, clip_end, output_path,
             ev_start = block[0]['start'] if i == 0 else word['start']
             ev_end = block[i + 1]['start'] if i < len(block) - 1 else block[-1]['end']
             if ev_end <= ev_start:
+                continue
+            # The hook owns the caption spot for its first seconds (one text
+            # on screen at a time); ``hide_before`` is when it is gone.
+            if ev_start < hide_before:
                 continue
 
             # A word longer than a line ("MOTHERFUCKER" at 9 chars a line)

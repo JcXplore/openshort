@@ -40,6 +40,9 @@ class DetailClipModel(BaseModel):
     video_description_for_instagram: str
     video_title_for_youtube_short: str
     viral_hook_text: str
+    # The one word of the hook drawn in yellow (hooks.headline_keyword falls
+    # back to a number or the longest word when it is missing or not in it).
+    hook_keyword: str = ""
     # One sentence on what makes THIS moment a clip, shown under the score in
     # the dashboard. Defaulted so a small local model that skips it does not
     # fail schema validation and lose the clip.
@@ -93,6 +96,7 @@ to worst by how likely they are to stop a viewer scrolling.
 class GroundedHook(BaseModel):
     on_screen: str
     viral_hook_text: str
+    hook_keyword: str = ""
     video_title_for_youtube_short: str
 
 
@@ -113,6 +117,8 @@ meaning is on the screen, not in the face.
    clip of this video, never drop a figure for a vaguer phrase.
 3. `video_title_for_youtube_short`: max 100 chars, same rule, in
    TRANSCRIPT_LANGUAGE, no fake claims.
+4. `hook_keyword`: the ONE word of your hook that carries it (the number,
+   the name, the thing), copied exactly as written in the hook.
 
 The current hook and title below were written WITHOUT seeing the frames and
 are the kind of topic summary you must replace. Do not reuse their wording.
@@ -124,7 +130,7 @@ TRANSCRIPT:
 {transcript}
 
 Return only:
-{{"on_screen": "<one line>", "viral_hook_text": "<max 10 words>", "video_title_for_youtube_short": "<max 100 chars>"}}
+{{"on_screen": "<one line>", "viral_hook_text": "<max 10 words>", "hook_keyword": "<one word of the hook>", "video_title_for_youtube_short": "<max 100 chars>"}}
 """
 
 
@@ -303,7 +309,13 @@ CLIP RULES:
 - Stay within the candidate window boundaries.
 - THE 2-SECOND RULE: the clip MUST open on its strongest moment. If the first
   2 seconds would not stop a cold viewer from scrolling, move the start or skip the clip.
-- Start slightly before the hook and end slightly after the payoff when possible.
+- FIRST FRAME = THE ATTEMPT, NOT THE RESULT: the opening frame must already show
+  the premise under way (the helicopter flying at the ship, the animal closing
+  in, the heist started), not the walk or drive up to it, and never the
+  outcome. When the hook or title asks a question, its answer is the clip's
+  ending: a first frame that already shows it spoils the clip.
+- END ON THE PAYOFF: cut a beat after the payoff lands, with no wind-down, so
+  the last frame flows back into the first. A Short that loops gets rewatched.
 - When a window has `viewer_moments` ([start, end] stretches the stream's
   viewers clipped), the best clip of that window should cover the strongest
   of them, opening a few seconds before it so the moment has its setup.
@@ -337,7 +349,8 @@ CLIP RULES:
 HOOK PLAYBOOK — pick the strongest fitting pattern for `viral_hook_text` (max 10 words):
 - Open question: "Why does everyone get this wrong?"
 - Hot take / controversy: "Stop doing this. Seriously."
-- Number / fact shock: "97% of people miss this."
+- Number / fact shock: "He robbed 100k in 40 seconds." Only a number that is
+  said or shown in the clip: never an invented statistic ("97% of people...").
 - Story loop: "This one email almost ruined me."
 - POV / pattern interrupt: "POV: you finally understand it."
 (These are English PATTERNS — always write the actual hook in TRANSCRIPT_LANGUAGE.)
@@ -351,6 +364,9 @@ COPY RULES — ALL text fields (descriptions, title, hook) MUST be written in TR
 - Descriptions (TikTok + Instagram): 1-2 punchy sentences that tease the payoff
   without spoiling it, then 3-5 topically relevant hashtags. No generic hashtag spam.
 - `video_title_for_youtube_short`: max 100 chars, curiosity-driven, no fake claims.
+- `hook_keyword`: the ONE word of `viral_hook_text` that carries it (the
+  number, the name, the thing: "ALIEN" in "We just found the alien in GTA"),
+  copied exactly as written in the hook. It is drawn in a highlight colour.
 - `predicted_score`: honest 0-100 estimate of viral potential.
 - `why`: one sentence, max 20 words, naming what makes THIS moment worth a
   clip — the specific hook, claim, number or payoff, not the topic.
@@ -372,6 +388,7 @@ Return only:
       "video_description_for_instagram": "<description + hashtags>",
       "video_title_for_youtube_short": "<title max 100 chars>",
       "viral_hook_text": "<short overlay max 10 words>",
+      "hook_keyword": "<the one word of the hook to highlight>",
       "why": "<one sentence, max 20 words>"
     }}
   ]

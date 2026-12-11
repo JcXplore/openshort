@@ -54,11 +54,6 @@ export default function MediaInput({ onProcess, isProcessing }) {
     const [autoHook, setAutoHook] = useState(() => {
         try { return localStorage.getItem('os_auto_hook') !== '0'; } catch { return true; }
     });
-    const [autoHookStyle, setAutoHookStyle] = useState(() => {
-        // v3 key: the default became 'outline' (the captions' own look); an old
-        // saved 'pill' was just the old default.
-        try { return localStorage.getItem('os_auto_hook_style_v3') || 'outline'; } catch { return 'outline'; }
-    });
     // Layout: 'auto' lets the AI pick per video (server default); the others
     // force one on so a podcast host who knows what they uploaded doesn't
     // depend on the detector, and 'none' keeps the plain single crop.
@@ -126,14 +121,12 @@ export default function MediaInput({ onProcess, isProcessing }) {
             clipMinSeconds: clipMinSeconds || null,
             clipMaxSeconds: clipMaxSeconds || null,
             autoHook,
-            autoHookStyle,
             layout,
             sourceStart: range ? Math.round(range.start) : null,
             sourceEnd: range ? Math.round(range.end) : null,
         };
         try {
             localStorage.setItem('os_auto_hook', autoHook ? '1' : '0');
-            localStorage.setItem('os_auto_hook_style_v3', autoHookStyle);
             localStorage.setItem('os_layout', layout);
         } catch { /* ignore */ }
         if (mode === 'url' && url) {
@@ -381,24 +374,10 @@ export default function MediaInput({ onProcess, isProcessing }) {
                                     auto hook titles on clips
                                 </label>
                                 {autoHook && (
-                                    <select
-                                        value={autoHookStyle}
-                                        onChange={(e) => setAutoHookStyle(e.target.value)}
-                                        className="input-field !w-auto text-xs py-1.5"
-                                    >
-                                        <option value="pill">Pills</option>
-                                        <option value="classic">Classic</option>
-                                        <option value="dark">Dark</option>
-                                        <option value="yellow">Yellow</option>
-                                        <option value="red">Red</option>
-                                        <option value="outline">Outline</option>
-                                        <option value="outline_yellow">Outline+</option>
-                                    </select>
-                                )}
-                                {autoHook && (
                                     <p className="w-full text-[11px] leading-relaxed text-muted">
-                                        You can change each clip&apos;s hook text, style, position and size
-                                        afterwards with its hook button.
+                                        Every hook uses one look: bold capitals, one word in yellow,
+                                        shown for the first seconds. You can change each clip&apos;s hook
+                                        text afterwards with its hook button.
                                     </p>
                                 )}
                             </div>

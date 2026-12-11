@@ -41,6 +41,8 @@ interface HookLook {
   shadow: boolean;
   /** One rounded box per line (hooks.py _draw_pills) instead of one card. */
   pills?: boolean;
+  /** hooks.py _draw_headline: capitals, bigger, soft shadow, 83% wide. */
+  headline?: boolean;
 }
 
 const HOOK_LOOKS: Record<string, HookLook> = {
@@ -51,6 +53,7 @@ const HOOK_LOOKS: Record<string, HookLook> = {
   red: { box: "rgba(220, 38, 38, 0.96)", text: "#FFFFFF", outlinePx: 0, shadow: true },
   outline: { box: null, text: "#FFFFFF", outlinePx: 8, shadow: false },
   outline_yellow: { box: null, text: "#FFD600", outlinePx: 8, shadow: false },
+  headline: { box: null, text: "#FFFFFF", outlinePx: 10, shadow: true, headline: true },
 };
 
 export const HookOverlay: React.FC<HookOverlayProps> = ({ config }) => {
@@ -130,7 +133,8 @@ const HookBox: React.FC<HookBoxProps> = ({ config, displayFrames }) => {
   // Typeface and size as hooks.py: the chosen font, else the style's own;
   // font size = factor x the 90%-of-width box.
   const typeface = HOOK_FONTS[config.font ?? (look.pills ? "montserrat" : "serif")] ?? HOOK_FONTS.serif;
-  const fontSize = Math.round(1080 * 0.9 * typeface.factor * scale);
+  // The headline's size is its own share of the width (hooks.HEADLINE_SIZE).
+  const fontSize = Math.round(look.headline ? 1080 * 0.09 * scale : 1080 * 0.9 * typeface.factor * scale);
   const outlinePx = Math.round(look.outlinePx * scale);
 
   if (look.pills) {
@@ -192,11 +196,11 @@ const HookBox: React.FC<HookBoxProps> = ({ config, displayFrames }) => {
         style={{
           opacity: animOpacity,
           transform: `scale(${animScale}) translateY(${animTranslateY}px)`,
-          maxWidth: "90%",
+          maxWidth: look.headline ? "83%" : "90%",
           backgroundColor: look.box ?? "transparent",
           borderRadius: 20,
           padding: look.box ? `${25 * scale}px ${30 * scale}px` : 0,
-          boxShadow: look.shadow ? "5px 5px 15px rgba(0, 0, 0, 0.25)" : "none",
+          boxShadow: look.shadow && look.box ? "5px 5px 15px rgba(0, 0, 0, 0.25)" : "none",
           textAlign: "center",
         }}
       >
@@ -206,8 +210,11 @@ const HookBox: React.FC<HookBoxProps> = ({ config, displayFrames }) => {
             fontSize,
             fontWeight: typeface.weight,
             color: look.text,
-            lineHeight: 1.4,
+            lineHeight: look.headline ? 1.15 : 1.4,
             wordBreak: "break-word",
+            ...(look.headline
+              ? { textTransform: "uppercase", textShadow: `${Math.round(8 * scale)}px ${Math.round(8 * scale)}px ${Math.round(10 * scale)}px rgba(0, 0, 0, 0.6)` }
+              : {}),
             ...(outlinePx > 0
               ? {
                   WebkitTextStroke: `${outlinePx}px #000000`,

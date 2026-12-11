@@ -62,6 +62,7 @@ class TestHookStyles:
     def test_expected_style_names(self):
         assert set(HOOK_STYLES) == {
             "pill", "classic", "dark", "yellow", "red", "outline", "outline_yellow",
+            "headline",
         }
 
     def test_pill_is_one_box_per_line_in_the_bundled_sans(self):

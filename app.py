@@ -1728,8 +1728,19 @@ def _reapply_captions(job_id, clip_index, video_path):
                                      clip['caption_style'],
                                      clip.get('layout_ranges'))
         import main as _main
+        # A file carrying the auto headline hook keeps its first seconds free
+        # of captions, as the job burned it (main.hook_hold).
+        hook = clip.get('auto_hook') or {}
+        hold = 0.0
+        if (hook.get('style') == 'headline'
+                and os.path.basename(video_path).startswith("hooked_")):
+            try:
+                hold = max(0.0, min(10.0, float(hook.get('duration_seconds') or 0)))
+            except (TypeError, ValueError):
+                hold = 0.0
         return _main.auto_caption_clip(video_path, transcript, start, end,
-                                       layout=clip.get('layout_ranges'))
+                                       layout=clip.get('layout_ranges'),
+                                       hide_before=hold)
     except Exception as e:
         print(f"⚠️  Could not re-apply captions to {video_path}: {e}")
         return None
@@ -4105,6 +4116,8 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(_handover_watch())
     asyncio.create_task(_resume_scan())
     cleanup_task = asyncio.create_task(cleanup_jobs())
+    if not BILLING_ENABLED:
+        asyncio.create_task(yt_performance.loop())  # idle unless YT_* creds are set
     if BILLING_ENABLED:
         await cloud.setup_async(app, keep_reservation_ids=_resumed_reservation_ids,
                                 live_reservation_ids=_live_reservation_ids,
@@ -8222,6 +8235,7 @@ def _post_video_blocking(url, headers, data, file_path, filename, timeout):
 
 
 import social_platforms
+import yt_performance
 from social_platforms import YOUTUBE_TITLE_MAX, youtube_title  # noqa: F401  (re-exported)
 
 
@@ -8363,10 +8377,10 @@ async def post_to_socials(req: SocialPostRequest, request: Request):
             if req.timezone:
                 data_payload["timezone"] = req.timezone
         
+        yt_title = req.title or clip.get('video_title_for_youtube_short', final_title)
         data_payload.update(social_platforms.upload_fields(
             req.platforms, title=final_title, description=final_description,
-            yt_title=req.title or clip.get('video_title_for_youtube_short', final_title),
-            tiktok_post_mode=TIKTOK_POST_MODE))
+            yt_title=yt_title, tiktok_post_mode=TIKTOK_POST_MODE))
 
         # The upload is a blocking multipart POST of the whole clip (tens of
         # seconds for TikTok+YouTube). Run inline, it froze the event loop:
@@ -8385,6 +8399,19 @@ async def post_to_socials(req: SocialPostRequest, request: Request):
         out = response.json()
         if isinstance(out, dict) and out.get("request_id"):
             _post_request_owners[str(out["request_id"])] = await _owner_id(request)
+        if not BILLING_ENABLED and "youtube" in req.platforms:
+            # The job dir is purged later; keep what made this clip so the
+            # channel's analytics can be traced back to it (yt_performance).
+            yt_performance.record_post({
+                "request_id": out.get("request_id") if isinstance(out, dict) else None,
+                "job_id": req.job_id, "clip_index": req.clip_index,
+                "posted_at": datetime.now(timezone.utc).isoformat(),
+                "title": social_platforms.youtube_title(yt_title),
+                "hook": clip.get("viral_hook_text"), "why": clip.get("why"),
+                "length_s": (clip.get("end") or 0) - (clip.get("start") or 0),
+                "predicted_score": clip.get("predicted_score"),
+                "experiment": clip.get("experiment"),
+            })
         return out
 
     except Exception as e:

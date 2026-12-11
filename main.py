@@ -31,6 +31,7 @@ import hook_grounding
 import layout_picker
 import llm_backend
 import yt_account
+import yt_performance
 import twitch_signals
 import chat_signals
 import camera_inset
@@ -1317,7 +1318,7 @@ def finalize_clip_passthrough(input_video, final_output_video):
 
 
 def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=None,
-                      plan_only=False, mark=False, layout=None):
+                      plan_only=False, mark=False, layout=None, hide_before=0.0):
     """Burn the default caption style onto a finished clip.
 
     ``split_ranges``: (start, end) stretches, in clip seconds, rendered with
@@ -1346,6 +1347,9 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
 
     ``layout``: the clip's layout_ranges (None reads the sidecar). It picks the
     look: streamer-layout clips ship with subtitles.STREAMER_CAPTION_STYLE.
+
+    ``hide_before``: seconds at the start left without captions, while the
+    auto hook holds the caption spot (hook_hold).
     """
     if os.environ.get("AUTO_CAPTIONS", "1").strip() == "0":
         return None
@@ -1397,7 +1401,8 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
                 border_color=style["border_color"], border_width=style["border_width"],
                 highlight_color=style["highlight_color"], effect=style["effect"],
                 base_opacity=style["base_opacity"], uppercase=style["uppercase"],
-                reveal=style.get("reveal", False), shadow=style.get("shadow", 0)):
+                reveal=style.get("reveal", False), shadow=style.get("shadow", 0),
+                hide_before=hide_before):
             print("   ℹ️ No words in range — clip ships without captions.")
             return None
 
@@ -1431,6 +1436,40 @@ def auto_caption_clip(clip_path, transcript, clip_start, clip_end, split_ranges=
         return None
 
 
+def hook_seconds(text):
+    """How long the auto hook stays: 0.3 s a word plus 0.8 s to take it in,
+    1.5-3 s (research: one glance, gone before the payoff; it was 5 s).
+    AUTO_HOOK_SECONDS pins it."""
+    pinned = os.environ.get("AUTO_HOOK_SECONDS", "").strip()
+    if pinned:
+        try:
+            return float(pinned)
+        except ValueError:
+            pass
+    words = len((text or "").split())
+    return round(min(3.0, max(1.5, 0.3 * words + 0.8)), 2)
+
+
+def hook_hold(clip):
+    """Seconds the captions wait at the start of this clip: the auto hook's
+    time on screen, when the job burns one (one text at a time)."""
+    text = (clip.get('viral_hook_text') or '').strip()
+    if os.environ.get("AUTO_HOOK") != "1" or not text:
+        return 0.0
+    return hook_seconds(text)
+
+
+def _hook_line(layout):
+    """A streamer clip's caption line at its start (the hook sits on it,
+    in the blur under the webcam), or None for the top spot."""
+    import layout_ranges as _layouts
+    for r in _layouts.normalise(layout):
+        if r["start"] <= 0.05:
+            seam = _layouts.seam_of(r)
+            return seam if seam and r["layout"] in ("streamer", "streamer_half") else None
+    return None
+
+
 def auto_hook_clip(clip_path, clip, captions=None, mark=False):
     """Burn the clip's Gemini hook text as a DERIVED file (AUTO_HOOK=1).
 
@@ -1456,21 +1495,14 @@ def auto_hook_clip(clip_path, clip, captions=None, mark=False):
     text = (clip.get('viral_hook_text') or '').strip()
     if not text:
         return None
-    style = os.environ.get("AUTO_HOOK_STYLE", "outline")
-    # The captions' typeface and one fixed spot on every clip: a Montserrat hook
-    # that moved per clip over Anton captions looked like two different apps.
-    font = os.environ.get("AUTO_HOOK_FONT", "anton")
+    # One look on every clip (the user's pick, from research): the captions'
+    # face in capitals, outlined, one yellow word. AUTO_HOOK_STYLE is ignored.
+    style = "headline"
+    font = "montserrat"
     position = os.environ.get("AUTO_HOOK_POSITION", "top")
+    seconds = hook_seconds(text)
     try:
-        seconds = float(os.environ.get("AUTO_HOOK_SECONDS", "5"))
-    except ValueError:
-        seconds = 5.0
-    try:
-        from hooks import add_hook_to_video, HOOK_STYLES, HOOK_FONTS
-        if style not in HOOK_STYLES:
-            style = "outline"
-        if font not in HOOK_FONTS:
-            font = "anton"
+        from hooks import add_hook_to_video, headline_keyword
         if position not in ("auto", "top", "center", "bottom"):
             position = "top"
         output_dir = os.path.dirname(clip_path)
@@ -1478,15 +1510,14 @@ def auto_hook_clip(clip_path, clip, captions=None, mark=False):
             output_dir, f"hooked_{int(time.time())}_{os.path.basename(clip_path)}")
         # "auto" (AUTO_HOOK_POSITION): off the speaker's face and off the
         # captions (hook_placement); the layout ranges say where captions sit.
+        keyword = headline_keyword(text, clip.get('hook_keyword'))
+        line = _hook_line(clip.get('layout_ranges'))
         config = {"text": text, "style": style, "font": font, "position": position,
-                  "duration_seconds": seconds}
-        if font == "anton":
-            # Capitals and a size step above the captions: the headline of the
-            # same look, not a smaller lowercase line next to it.
-            text = text.upper()
-            config["text"] = text
-        place = {"position": position, "font": font,
-                 "font_scale": 1.2 if font == "anton" else 1.0,
+                  "duration_seconds": seconds, "keyword": keyword}
+        if line:
+            config["center_y"] = line
+        place = {"position": position, "font": font, "keyword": keyword,
+                 "center_y": line,
                  "layout_ranges": clip.get('layout_ranges'),
                  "has_captions": bool(captions)}
 
@@ -2186,15 +2217,23 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, chat_m
             transcript_result, video_duration,
             window_seconds=max(90, int(max_secs * 1.5)))
         costs = []
+        target = shortlist_target(video_duration)
         moments = [m for m in chat_moments or [] if float(m["at"]) <= float(video_duration or 0)]
+        chat_windows = []
         if moments:
-            windows = chat_signals.moment_windows(
+            chat_windows = chat_signals.moment_windows(
                 moments, transcript_result, video_duration,
-                window_seconds=max(90, int(max_secs * 1.5)),
-                count=shortlist_target(video_duration))
+                window_seconds=max(90, int(max_secs * 1.5)), count=target)
             kind = "chat spike" if moments[0].get("source") == "chat" else "'Most replayed' peak"
-            print(f"   💬 Chat leads: clipping around the {len(windows)} strongest {kind}(s) "
-                  f"at {[w['chat_peak_at'] for w in windows]}s.")
+            print(f"   💬 Chat leads: clipping around the {len(chat_windows)} strongest {kind}(s) "
+                  f"at {[w['chat_peak_at'] for w in chat_windows]}s.")
+            # Peaks can be sparse ("Most replayed" gives ~3 for a whole stream, so a
+            # 60-min stretch may hold 1): the transcript-scored windows that don't
+            # overlap a peak fill the rest of the shortlist instead of capping the job.
+            windows = [w for w in windows if len(chat_windows) < target and not any(
+                w["start"] < c["end"] and c["start"] < w["end"] for c in chat_windows)]
+            if windows:
+                print(f"   Topping up with transcript moments: {len(windows)} window(s) to score.")
         else:
             print(f"   Built {len(windows)} scoring window(s).")
 
@@ -2209,8 +2248,7 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, chat_m
         # each batch SELECT instead (the old "up to 3 per batch") capped the
         # shortlist at 3 * n_batches, under the target for any source shorter
         # than ~30 min. See clip_selection.score_batches.
-        target = shortlist_target(video_duration)
-        heat = twitch_signals.window_heat(windows, viewer_clips) if viewer_clips else {}
+        heat = twitch_signals.window_heat(chat_windows + windows, viewer_clips) if viewer_clips else {}
         if heat:
             print(f"   👀 Viewer clips fall in {len(heat)} window(s).")
 
@@ -2236,7 +2274,7 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, chat_m
                 windows_json=json.dumps(_payload(ws), ensure_ascii=False))
 
         # Chat-led windows are already the shortlist: the audience ranked them.
-        for batch in ([] if moments else score_batches(windows, SCORE_BATCH)):
+        for batch in score_batches(windows, SCORE_BATCH):
             scored.extend(_run_stage_split(
                 client, model_name, batch, _score_prompt,
                 gemini_worker.ScoreResponse, "windows", costs, "score"))
@@ -2245,9 +2283,10 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, chat_m
         # more candidates without exploding the detail call.
         scored.sort(key=lambda w: w.get("score", 0), reverse=True)
         by_id = {w["id"]: w for w in windows}
-        shortlist = [by_id[w["id"]] for w in scored[:target] if w.get("id") in by_id]
-        if not shortlist:
-            shortlist = windows[:target]  # chat-led, or scoring returned nothing usable
+        shortlist = [by_id[w["id"]] for w in scored if w.get("id") in by_id][:target - len(chat_windows)]
+        if not shortlist and not chat_windows:
+            shortlist = windows[:target]  # scoring returned nothing usable
+        shortlist = chat_windows + shortlist
         if heat and not moments:
             before = {w["id"] for w in shortlist}
             ranked = [by_id[w["id"]] for w in scored if w.get("id") in by_id] or windows
@@ -2260,6 +2299,12 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, chat_m
         # --- Pass 2: detailed clip extraction on the shortlist ---
         min_clips, max_clips = clip_count_targets(len(shortlist))
 
+        # What the channel's own Shorts analytics taught (yt_performance), read once.
+        learnings = yt_performance.load_learnings()
+        channel_block = yt_performance.prompt_block(learnings)
+        if channel_block:
+            print("   📈 Steering the picker with the channel's Shorts analytics.")
+
         def _detail_prompt_for(lo, hi):
             # A split batch keeps the full clip-count band: a short list can
             # still hold the best clips, and the model returns fewer anyway.
@@ -2268,7 +2313,7 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, chat_m
                     video_duration=video_duration, language=language,
                     min_clips=lo, max_clips=hi,
                     min_secs=min_secs, max_secs=max_secs,
-                    windows_json=json.dumps(_payload(ws), ensure_ascii=False))
+                    windows_json=json.dumps(_payload(ws), ensure_ascii=False)) + channel_block
             return build
 
         shorts = _run_stage_split(client, model_name, shortlist,
@@ -2335,6 +2380,10 @@ def get_viral_clips(transcript_result, video_duration, viewer_clips=None, chat_m
             print("⚠️ 2-pass returned no clips.")
             return None
 
+        experiment = yt_performance.active_experiment(learnings)
+        if experiment:
+            for s in shorts:
+                s["experiment"] = experiment
         result = {"shorts": shorts}
         if cost_analysis:
             result["cost_analysis"] = cost_analysis
@@ -3027,7 +3076,8 @@ if __name__ == '__main__':
                         if (clip.get('viral_hook_text') or '').strip():
                             plan = auto_caption_clip(clip_final_path, transcript, start, end,
                                                      split_ranges=split_ranges, plan_only=True,
-                                                     layout=clip['layout_ranges'])
+                                                     layout=clip['layout_ranges'],
+                                                     hide_before=hook_hold(clip))
                         hooked = auto_hook_clip(clip_final_path, clip, captions=plan,
                                                 mark=os.environ.get("WATERMARK") == "1")
                         if hooked:
@@ -3038,7 +3088,8 @@ if __name__ == '__main__':
                             captioned = auto_caption_clip(
                                 deliver_path, transcript, start, end,
                                 split_ranges=split_ranges, layout=clip['layout_ranges'],
-                                mark=os.environ.get("WATERMARK") == "1")
+                                mark=os.environ.get("WATERMARK") == "1",
+                                hide_before=hook_hold(clip) if clip.get('auto_hook') else 0.0)
                         served = captioned or deliver_path
                         if os.environ.get("WATERMARK") == "1":
                             served = mark_delivery(served)
